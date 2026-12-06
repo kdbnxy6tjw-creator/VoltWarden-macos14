@@ -39,8 +39,8 @@ class ChargingHelperManager {
     private static let manualDaemonPlist =
         "/Library/LaunchDaemons/com.srimanachanta.stasis.charging-helper.native.plist"
 
-    private var hasManualDaemon: Bool {
-        FileManager.default.fileExists(atPath: Self.manualDaemonPlist)
+    private static var hasManualDaemon: Bool {
+        FileManager.default.fileExists(atPath: manualDaemonPlist)
     }
 
     // MARK: - State
@@ -64,11 +64,11 @@ class ChargingHelperManager {
     // MARK: - Status
 
     var isInstalled: Bool {
-        hasManualDaemon || service.status == .enabled
+        Self.hasManualDaemon || service.status == .enabled
     }
 
     var isRegistered: Bool {
-        hasManualDaemon || service.status == .enabled || service.status == .requiresApproval
+        Self.hasManualDaemon || service.status == .enabled || service.status == .requiresApproval
     }
 
     // MARK: - Init
@@ -81,7 +81,7 @@ class ChargingHelperManager {
                     Self.plistName
             )
 
-        if hasManualDaemon {
+        if Self.hasManualDaemon {
             helperStatus = .installed
             return
         }
@@ -109,7 +109,7 @@ class ChargingHelperManager {
         // Ad-hoc self-use builds cannot rely on ServiceManagement: the daemon
         // was installed once with sudo instead. Keep the UI consistent rather
         // than attempting a registration that would fail.
-        if hasManualDaemon {
+        if Self.hasManualDaemon {
             logger.info("Manual charging helper daemon detected; skipping SMAppService registration")
             refreshStatus()
             return
@@ -154,7 +154,7 @@ class ChargingHelperManager {
 
     func uninstall() throws {
 
-        if hasManualDaemon {
+        if Self.hasManualDaemon {
             logger.warning(
                 "Manual charging helper daemon must be removed with scripts/install-adhoc-helper.sh --uninstall"
             )
@@ -178,7 +178,7 @@ class ChargingHelperManager {
 
     func refreshStatus() {
 
-        if hasManualDaemon {
+        if Self.hasManualDaemon {
             helperStatus = .installed
             return
         }

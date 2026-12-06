@@ -1,9 +1,6 @@
 name: Publish v1.0
 
 on:
-  push:
-    paths:
-      - .github/workflows/publish-v1.yml
   workflow_dispatch:
 
 permissions:
