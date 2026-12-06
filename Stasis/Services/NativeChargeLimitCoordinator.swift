@@ -84,12 +84,13 @@ final class NativeChargeLimitCoordinator {
 
     convenience init(
         batteryService: BatteryService,
-        backend: NativeChargeLimitBackend = NativeChargeLimitBackend()
+        backend: NativeChargeLimitBackend? = nil
     ) {
+        let resolved = backend ?? NativeChargeLimitBackend()
         self.init(operations: Operations(
-            isAvailable: { backend.isAvailable },
-            enable: { try backend.ensureEnabled() },
-            disable: { try backend.disable() },
+            isAvailable: { resolved.isAvailable },
+            enable: { try resolved.ensureEnabled() },
+            disable: { try resolved.disable() },
             applyLimit: { try await batteryService.applyNativeChargeLimit(limit: $0) },
             readSystemState: { await Self.readSystemNativeChargeLimitState() },
             refreshMetrics: { batteryService.scheduleTransitionPolls() },

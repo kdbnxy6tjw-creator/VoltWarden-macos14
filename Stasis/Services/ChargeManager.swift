@@ -164,11 +164,13 @@ class ChargeManager {
         nativeCoordinator: NativeChargeLimitCoordinator? = nil,
         startObserving: Bool = true,
         sleepAssertionHandler: ((Bool) -> Void)? = nil,
-        record: @escaping (String, String) -> Void = { ControlDiagnostics.shared.record($0, $1) }
+        record: ((String, String) -> Void)? = nil
     ) {
         self.batteryService = batteryService
         self.sleepAssertionHandler = sleepAssertionHandler
-        self.record = record
+        self.record = record ?? { category, message in
+            ControlDiagnostics.shared.record(category, message)
+        }
 
         self.nativeChargeLimitCoordinator =
             nativeCoordinator ?? NativeChargeLimitCoordinator(
