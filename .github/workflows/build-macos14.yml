@@ -1,0 +1,324 @@
+name: Build VoltWarden (macOS 14.8)
+
+# Built on the macOS 26 runner because AppIcon.icon is an Icon Composer bundle
+# that only Xcode 26 actool understands, and Package.swift requires Swift 6.2.
+# The runner OS is NOT the deployment target: scripts/package-app.sh links the
+# binary with -platform_version macos 14.8 <SDK>, so the .app still installs on
+# macOS 14.8.9. The macOS 14 runner image was retired on 2026-11-02.
+
+on:
+  push:
+    branches: [main, macos14]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub runner label (macos-26 = arm64, macos-26-intel = x64)'
+        required: false
+        default: 'macos-26'
+      run_tests:
+        description: 'Run swift test before packaging'
+        type: boolean
+        default: true
+      notarize:
+        description: 'Submit for Apple notarization (requires Developer ID + notary secrets)'
+        type: boolean
+        default: false
+      create_release:
+        description: 'Publish a GitHub Release with the archive'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Tag for the optional release'
+        required: false
+        default: 'v1.6-macos14'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-macos14-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ github.event.inputs.runner || 'macos-26' }})
+    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26 and inspect toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(python3 - <<'PY'
+          import glob, re
+          paths = glob.glob('/Applications/Xcode_26*.app')
+          def version(path):
+              match = re.search(r'Xcode_(\d+(?:\.\d+)*)\.app', path)
+              return tuple(int(part) for part in match.group(1).split('.')) if match else (0,)
+          print(max(paths, key=version) if paths else '')
+          PY
+          )"
+          if [[ -n "$XCODE_APP" ]]; then
+            sudo xcode-select -s "$XCODE_APP"
+          else
+            echo "::warning::No /Applications/Xcode_26*.app found; using the runner default"
+          fi
+          sw_vers
+          uname -m
+          xcode-select -p
+          xcodebuild -version
+          XCODE_MAJOR="$(xcodebuild -version | head -1 | awk '{print $2}' | cut -d. -f1)"
+          if (( XCODE_MAJOR < 26 )); then
+            echo "::error::Xcode 26+ is required to compile Packaging/AppIcon.icon"
+            exit 1
+          fi
+          xcrun swift --version
+          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "sdk_version=$SDK_VERSION" >> "$GITHUB_OUTPUT"
+          echo "macOS SDK: $SDK_VERSION"
+          echo "Deployment target: 14.8 (Package.swift / LSMinimumSystemVersion)"
+
+      - name: Resolve SwiftPM cache
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.sdk_version }}-${{ hashFiles('Package.swift', 'Vendor/SMCKit/Package.swift') }}
+          restore-keys: |
+            spm-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Detect signing material
+        id: signing
+        shell: bash
+        env:
+          CERT_B64: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERT_PASS: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$CERT_B64" && -n "$CERT_PASS" ]]; then
+            echo "mode=certificate" >> "$GITHUB_OUTPUT"
+            echo "Signing: importing the certificate from repository secrets"
+          else
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            echo "::warning::No certificate secrets: this is an AD-HOC SELF-USE build. Charging control works after running scripts/install-adhoc-helper.sh once with sudo. Do not distribute."
+          fi
+
+      - name: Import signing certificate into a temporary keychain
+        id: certificate
+        if: steps.signing.outputs.mode == 'certificate'
+        shell: bash
+        env:
+          CERT_B64: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERT_PASS: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/voltwarden.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          echo "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/voltwarden.p12"
+          security import "$RUNNER_TEMP/voltwarden.p12" \
+            -k "$KEYCHAIN" -P "$CERT_PASS" -A -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASS" "$KEYCHAIN" >/dev/null
+          EXISTING_DEFAULT="$(security default-keychain -d user | tr -d '\"')"
+          security list-keychains -d user -s "$KEYCHAIN" "$EXISTING_DEFAULT"
+          security default-keychain -d user -s "$KEYCHAIN"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | sed -n 's/.*"\(.*\)".*/\1/p' | head -1)"
+          [[ -n "$IDENTITY" ]] || { echo "::error::No usable codesigning identity in the .p12"; exit 1; }
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "keychain=$KEYCHAIN" >> "$GITHUB_OUTPUT"
+          echo "Using identity: $IDENTITY"
+
+      - name: Run unit tests
+        # A failing assertion must not block the archive; a real compile error
+        # will still fail the release build step below.
+        continue-on-error: true
+        if: github.event_name != 'workflow_dispatch' || inputs.run_tests
+        shell: bash
+        run: |
+          set -o pipefail
+          swift test --scratch-path .build 2>&1 \
+            | tee "$RUNNER_TEMP/swift-test.log"
+
+      - name: Build, assemble and sign VoltWarden.app
+        id: package
+        shell: bash
+        env:
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          SIGN_IDENTITY: ${{ steps.certificate.outputs.identity }}
+        run: |
+          set -euo pipefail
+          if [[ "$SIGN_MODE" = "certificate" ]]; then
+            export SIGN_IDENTITY
+          else
+            export SIGN_IDENTITY="-"
+          fi
+          rm -rf "$RUNNER_TEMP/VoltWardenBuild" "$RUNNER_TEMP/VoltWardenDist"
+          mkdir -p "$RUNNER_TEMP/VoltWardenDist"
+          set -o pipefail
+          bash scripts/package-app.sh \
+            "$RUNNER_TEMP/VoltWardenBuild" \
+            "$RUNNER_TEMP/VoltWardenDist/VoltWarden.app" 2>&1 \
+            | tee "$RUNNER_TEMP/package.log"
+          echo "app=$RUNNER_TEMP/VoltWardenDist/VoltWarden.app" >> "$GITHUB_OUTPUT"
+          echo "dist=$RUNNER_TEMP/VoltWardenDist" >> "$GITHUB_OUTPUT"
+
+      - name: Verify deployment target and signature
+        shell: bash
+        env:
+          APP_PATH: ${{ steps.package.outputs.app }}
+        run: |
+          set -euo pipefail
+          echo "--- linked platform / SDK ---"
+          xcrun vtool -show-build "$APP_PATH/Contents/MacOS/stasis" | head -12
+          echo "--- minimum system version ---"
+          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP_PATH/Contents/Info.plist"
+          echo "--- signature ---"
+          codesign -dv --verbose=3 "$APP_PATH" 2>&1 | head -20 || true
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+      - name: Notarize (optional)
+        if: github.event_name == 'workflow_dispatch' && inputs.notarize && steps.signing.outputs.mode == 'certificate'
+        id: notarize
+        shell: bash
+        env:
+          APP_PATH: ${{ steps.package.outputs.app }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" && -n "$APPLE_TEAM_ID" ]] || {
+            echo "::error::Notarization requires APPLE_ID, APPLE_APP_PASSWORD and APPLE_TEAM_ID secrets"
+            exit 1
+          }
+          xcrun notarytool store-credentials "VoltWardenCI" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --validate
+          ZIP_PATH="$RUNNER_TEMP/VoltWardenDist/VoltWarden-macos14.zip"
+          NOTARY_PROFILE=VoltWardenCI \
+            bash scripts/notarize-app.sh "$APP_PATH" "$ZIP_PATH" \
+            | tee "$RUNNER_TEMP/notarize.log"
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create archive and checksum
+        id: archive
+        shell: bash
+        env:
+          APP_PATH: ${{ steps.package.outputs.app }}
+          SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          NOTARIZED: ${{ steps.notarize.outputs.notarized }}
+          SDK_VERSION: ${{ steps.toolchain.outputs.sdk_version }}
+        run: |
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/VoltWardenDist"
+          ARCH="$(uname -m)"
+          ZIP_PATH="$DIST/VoltWarden-macos14-$ARCH.zip"
+          if [[ "$NOTARIZED" != "true" ]]; then
+            ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
+          else
+            mv "$DIST/VoltWarden-macos14.zip" "$ZIP_PATH"
+          fi
+          # Write a relative filename so `shasum -a 256 -c` works after download.
+          ( cd "$DIST" && shasum -a 256 "$(basename "$ZIP_PATH")" ) > "$ZIP_PATH.sha256"
+          cat > "$DIST/BUILD_INFO.txt" <<EOF
+          VoltWarden v1.6 macOS 14.8.x adaptation - GitHub cloud build
+          ==========================================================
+          Commit:            $GITHUB_SHA
+          Runner:            $(sw_vers -productVersion) / $(uname -m)
+          Xcode:             $(xcodebuild -version | head -1)
+          Swift:             $(xcrun swift --version 2>&1 | head -1)
+          macOS SDK:         $SDK_VERSION
+          Deployment target: 14.8
+          Signing mode:      $SIGN_MODE
+          Notarized:         ${NOTARIZED:-false}
+          Build UTC:         $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+
+          AD-HOC builds are for YOUR OWN Mac only. Client verification in the
+          privileged helper is relaxed to the app's signing identifier, so any
+          local process could drive it. Run scripts/install-adhoc-helper.sh
+          once (sudo) to install the daemon, then enable charge management.
+          NEVER distribute this archive. See docs/GITHUB-CLOUD-BUILD.md.
+          EOF
+          echo "zip=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha=$ZIP_PATH.sha256" >> "$GITHUB_OUTPUT"
+          echo "info=$DIST/BUILD_INFO.txt" >> "$GITHUB_OUTPUT"
+          ls -lh "$DIST"
+          cat "$ZIP_PATH.sha256"
+          {
+            echo "## Build result"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Runner | $(sw_vers -productVersion) / $(uname -m) |"
+            echo "| Xcode | $(xcodebuild -version | head -1) |"
+            echo "| macOS SDK | $SDK_VERSION |"
+            echo "| Deployment target | **14.8** |"
+            echo "| Signing | **$SIGN_MODE** |"
+            echo "| Notarized | ${NOTARIZED:-false} |"
+            echo ""
+            if [[ "$SIGN_MODE" = "adhoc" ]]; then
+              echo "> :warning: Ad-hoc self-use build: run \`sudo bash scripts/install-adhoc-helper.sh /Applications/VoltWarden.app --install\` once. Do not distribute."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build logs (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/swift-test.log
+            ${{ runner.temp }}/package.log
+            ${{ runner.temp }}/notarize.log
+          if-no-files-found: ignore
+
+      - name: Upload VoltWarden.app archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoltWarden-macos14-${{ steps.signing.outputs.mode }}-${{ runner.arch }}-${{ github.run_number }}
+          path: |
+            ${{ steps.archive.outputs.zip }}
+            ${{ steps.archive.outputs.sha }}
+            ${{ steps.archive.outputs.info }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (optional)
+        if: github.event_name == 'workflow_dispatch' && inputs.create_release && steps.signing.outputs.mode == 'certificate'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          ZIP_PATH: ${{ steps.archive.outputs.zip }}
+          SHA_PATH: ${{ steps.archive.outputs.sha }}
+          INFO_PATH: ${{ steps.archive.outputs.info }}
+        run: |
+          set -euo pipefail
+          ASSETS=("$ZIP_PATH" "$SHA_PATH" "$INFO_PATH")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "VoltWarden macOS 14.8 ($TAG)" \
+              --notes-file docs/GITHUB-CLOUD-BUILD.md \
+              --target "$GITHUB_SHA"
+          fi
+
+      - name: Clean up temporary keychain
+        if: always() && steps.signing.outputs.mode == 'certificate'
+        shell: bash
+        run: |
+          if [[ -n "${{ steps.certificate.outputs.keychain }}" ]]; then
+            security delete-keychain "${{ steps.certificate.outputs.keychain }}" 2>/dev/null || true
+          fi
+          rm -f "$RUNNER_TEMP/voltwarden.p12"

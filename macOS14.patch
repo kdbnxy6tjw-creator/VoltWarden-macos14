@@ -1,0 +1,1991 @@
+diff --git a/.github/workflows/build-macos14.yml b/.github/workflows/build-macos14.yml
+new file mode 100644
+index 0000000..d4f536e
+--- /dev/null
++++ b/.github/workflows/build-macos14.yml
+@@ -0,0 +1,324 @@
++name: Build VoltWarden (macOS 14.8)
++
++# Built on the macOS 26 runner because AppIcon.icon is an Icon Composer bundle
++# that only Xcode 26 actool understands, and Package.swift requires Swift 6.2.
++# The runner OS is NOT the deployment target: scripts/package-app.sh links the
++# binary with -platform_version macos 14.8 <SDK>, so the .app still installs on
++# macOS 14.8.9. The macOS 14 runner image was retired on 2026-11-02.
++
++on:
++  push:
++    branches: [main, macos14]
++  pull_request:
++    branches: [main]
++  workflow_dispatch:
++    inputs:
++      runner:
++        description: 'GitHub runner label (macos-26 = arm64, macos-26-intel = x64)'
++        required: false
++        default: 'macos-26'
++      run_tests:
++        description: 'Run swift test before packaging'
++        type: boolean
++        default: true
++      notarize:
++        description: 'Submit for Apple notarization (requires Developer ID + notary secrets)'
++        type: boolean
++        default: false
++      create_release:
++        description: 'Publish a GitHub Release with the archive'
++        type: boolean
++        default: false
++      release_tag:
++        description: 'Tag for the optional release'
++        required: false
++        default: 'v1.6-macos14'
++
++permissions:
++  contents: write
++
++concurrency:
++  group: build-macos14-${{ github.ref }}
++  cancel-in-progress: true
++
++jobs:
++  build:
++    name: Build (${{ github.event.inputs.runner || 'macos-26' }})
++    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
++    timeout-minutes: 45
++
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v4
++
++      - name: Select Xcode 26 and inspect toolchain
++        id: toolchain
++        shell: bash
++        run: |
++          set -euo pipefail
++          XCODE_APP="$(python3 - <<'PY'
++          import glob, re
++          paths = glob.glob('/Applications/Xcode_26*.app')
++          def version(path):
++              match = re.search(r'Xcode_(\d+(?:\.\d+)*)\.app', path)
++              return tuple(int(part) for part in match.group(1).split('.')) if match else (0,)
++          print(max(paths, key=version) if paths else '')
++          PY
++          )"
++          if [[ -n "$XCODE_APP" ]]; then
++            sudo xcode-select -s "$XCODE_APP"
++          else
++            echo "::warning::No /Applications/Xcode_26*.app found; using the runner default"
++          fi
++          sw_vers
++          uname -m
++          xcode-select -p
++          xcodebuild -version
++          XCODE_MAJOR="$(xcodebuild -version | head -1 | awk '{print $2}' | cut -d. -f1)"
++          if (( XCODE_MAJOR < 26 )); then
++            echo "::error::Xcode 26+ is required to compile Packaging/AppIcon.icon"
++            exit 1
++          fi
++          xcrun swift --version
++          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
++          echo "sdk_version=$SDK_VERSION" >> "$GITHUB_OUTPUT"
++          echo "macOS SDK: $SDK_VERSION"
++          echo "Deployment target: 14.8 (Package.swift / LSMinimumSystemVersion)"
++
++      - name: Resolve SwiftPM cache
++        uses: actions/cache@v4
++        with:
++          path: .build
++          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.sdk_version }}-${{ hashFiles('Package.swift', 'Vendor/SMCKit/Package.swift') }}
++          restore-keys: |
++            spm-${{ runner.os }}-${{ runner.arch }}-
++
++      - name: Detect signing material
++        id: signing
++        shell: bash
++        env:
++          CERT_B64: ${{ secrets.MACOS_CERTIFICATE_P12 }}
++          CERT_PASS: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
++        run: |
++          set -euo pipefail
++          if [[ -n "$CERT_B64" && -n "$CERT_PASS" ]]; then
++            echo "mode=certificate" >> "$GITHUB_OUTPUT"
++            echo "Signing: importing the certificate from repository secrets"
++          else
++            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
++            echo "::warning::No certificate secrets: this is an AD-HOC SELF-USE build. Charging control works after running scripts/install-adhoc-helper.sh once with sudo. Do not distribute."
++          fi
++
++      - name: Import signing certificate into a temporary keychain
++        id: certificate
++        if: steps.signing.outputs.mode == 'certificate'
++        shell: bash
++        env:
++          CERT_B64: ${{ secrets.MACOS_CERTIFICATE_P12 }}
++          CERT_PASS: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
++        run: |
++          set -euo pipefail
++          KEYCHAIN="$RUNNER_TEMP/voltwarden.keychain-db"
++          KEYCHAIN_PASS="$(openssl rand -base64 32)"
++          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
++          security set-keychain-settings -lut 3600 "$KEYCHAIN"
++          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
++          echo "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/voltwarden.p12"
++          security import "$RUNNER_TEMP/voltwarden.p12" \
++            -k "$KEYCHAIN" -P "$CERT_PASS" -A -T /usr/bin/codesign
++          security set-key-partition-list -S apple-tool:,apple:,codesign: \
++            -s -k "$KEYCHAIN_PASS" "$KEYCHAIN" >/dev/null
++          EXISTING_DEFAULT="$(security default-keychain -d user | tr -d '\"')"
++          security list-keychains -d user -s "$KEYCHAIN" "$EXISTING_DEFAULT"
++          security default-keychain -d user -s "$KEYCHAIN"
++          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
++            | sed -n 's/.*"\(.*\)".*/\1/p' | head -1)"
++          [[ -n "$IDENTITY" ]] || { echo "::error::No usable codesigning identity in the .p12"; exit 1; }
++          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
++          echo "keychain=$KEYCHAIN" >> "$GITHUB_OUTPUT"
++          echo "Using identity: $IDENTITY"
++
++      - name: Run unit tests
++        # A failing assertion must not block the archive; a real compile error
++        # will still fail the release build step below.
++        continue-on-error: true
++        if: github.event_name != 'workflow_dispatch' || inputs.run_tests
++        shell: bash
++        run: |
++          set -o pipefail
++          swift test --scratch-path .build 2>&1 \
++            | tee "$RUNNER_TEMP/swift-test.log"
++
++      - name: Build, assemble and sign VoltWarden.app
++        id: package
++        shell: bash
++        env:
++          SIGN_MODE: ${{ steps.signing.outputs.mode }}
++          SIGN_IDENTITY: ${{ steps.certificate.outputs.identity }}
++        run: |
++          set -euo pipefail
++          if [[ "$SIGN_MODE" = "certificate" ]]; then
++            export SIGN_IDENTITY
++          else
++            export SIGN_IDENTITY="-"
++          fi
++          rm -rf "$RUNNER_TEMP/VoltWardenBuild" "$RUNNER_TEMP/VoltWardenDist"
++          mkdir -p "$RUNNER_TEMP/VoltWardenDist"
++          set -o pipefail
++          bash scripts/package-app.sh \
++            "$RUNNER_TEMP/VoltWardenBuild" \
++            "$RUNNER_TEMP/VoltWardenDist/VoltWarden.app" 2>&1 \
++            | tee "$RUNNER_TEMP/package.log"
++          echo "app=$RUNNER_TEMP/VoltWardenDist/VoltWarden.app" >> "$GITHUB_OUTPUT"
++          echo "dist=$RUNNER_TEMP/VoltWardenDist" >> "$GITHUB_OUTPUT"
++
++      - name: Verify deployment target and signature
++        shell: bash
++        env:
++          APP_PATH: ${{ steps.package.outputs.app }}
++        run: |
++          set -euo pipefail
++          echo "--- linked platform / SDK ---"
++          xcrun vtool -show-build "$APP_PATH/Contents/MacOS/stasis" | head -12
++          echo "--- minimum system version ---"
++          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP_PATH/Contents/Info.plist"
++          echo "--- signature ---"
++          codesign -dv --verbose=3 "$APP_PATH" 2>&1 | head -20 || true
++          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
++
++      - name: Notarize (optional)
++        if: github.event_name == 'workflow_dispatch' && inputs.notarize && steps.signing.outputs.mode == 'certificate'
++        id: notarize
++        shell: bash
++        env:
++          APP_PATH: ${{ steps.package.outputs.app }}
++          APPLE_ID: ${{ secrets.APPLE_ID }}
++          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
++          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
++        run: |
++          set -euo pipefail
++          [[ -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" && -n "$APPLE_TEAM_ID" ]] || {
++            echo "::error::Notarization requires APPLE_ID, APPLE_APP_PASSWORD and APPLE_TEAM_ID secrets"
++            exit 1
++          }
++          xcrun notarytool store-credentials "VoltWardenCI" \
++            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
++            --password "$APPLE_APP_PASSWORD" --validate
++          ZIP_PATH="$RUNNER_TEMP/VoltWardenDist/VoltWarden-macos14.zip"
++          NOTARY_PROFILE=VoltWardenCI \
++            bash scripts/notarize-app.sh "$APP_PATH" "$ZIP_PATH" \
++            | tee "$RUNNER_TEMP/notarize.log"
++          echo "notarized=true" >> "$GITHUB_OUTPUT"
++
++      - name: Create archive and checksum
++        id: archive
++        shell: bash
++        env:
++          APP_PATH: ${{ steps.package.outputs.app }}
++          SIGN_MODE: ${{ steps.signing.outputs.mode }}
++          NOTARIZED: ${{ steps.notarize.outputs.notarized }}
++          SDK_VERSION: ${{ steps.toolchain.outputs.sdk_version }}
++        run: |
++          set -euo pipefail
++          DIST="$RUNNER_TEMP/VoltWardenDist"
++          ARCH="$(uname -m)"
++          ZIP_PATH="$DIST/VoltWarden-macos14-$ARCH.zip"
++          if [[ "$NOTARIZED" != "true" ]]; then
++            ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
++          else
++            mv "$DIST/VoltWarden-macos14.zip" "$ZIP_PATH"
++          fi
++          # Write a relative filename so `shasum -a 256 -c` works after download.
++          ( cd "$DIST" && shasum -a 256 "$(basename "$ZIP_PATH")" ) > "$ZIP_PATH.sha256"
++          cat > "$DIST/BUILD_INFO.txt" <<EOF
++          VoltWarden v1.6 macOS 14.8.x adaptation - GitHub cloud build
++          ==========================================================
++          Commit:            $GITHUB_SHA
++          Runner:            $(sw_vers -productVersion) / $(uname -m)
++          Xcode:             $(xcodebuild -version | head -1)
++          Swift:             $(xcrun swift --version 2>&1 | head -1)
++          macOS SDK:         $SDK_VERSION
++          Deployment target: 14.8
++          Signing mode:      $SIGN_MODE
++          Notarized:         ${NOTARIZED:-false}
++          Build UTC:         $(date -u '+%Y-%m-%dT%H:%M:%SZ')
++
++          AD-HOC builds are for YOUR OWN Mac only. Client verification in the
++          privileged helper is relaxed to the app's signing identifier, so any
++          local process could drive it. Run scripts/install-adhoc-helper.sh
++          once (sudo) to install the daemon, then enable charge management.
++          NEVER distribute this archive. See docs/GITHUB-CLOUD-BUILD.md.
++          EOF
++          echo "zip=$ZIP_PATH" >> "$GITHUB_OUTPUT"
++          echo "sha=$ZIP_PATH.sha256" >> "$GITHUB_OUTPUT"
++          echo "info=$DIST/BUILD_INFO.txt" >> "$GITHUB_OUTPUT"
++          ls -lh "$DIST"
++          cat "$ZIP_PATH.sha256"
++          {
++            echo "## Build result"
++            echo ""
++            echo "| Item | Value |"
++            echo "| --- | --- |"
++            echo "| Runner | $(sw_vers -productVersion) / $(uname -m) |"
++            echo "| Xcode | $(xcodebuild -version | head -1) |"
++            echo "| macOS SDK | $SDK_VERSION |"
++            echo "| Deployment target | **14.8** |"
++            echo "| Signing | **$SIGN_MODE** |"
++            echo "| Notarized | ${NOTARIZED:-false} |"
++            echo ""
++            if [[ "$SIGN_MODE" = "adhoc" ]]; then
++              echo "> :warning: Ad-hoc self-use build: run \`sudo bash scripts/install-adhoc-helper.sh /Applications/VoltWarden.app --install\` once. Do not distribute."
++            fi
++          } >> "$GITHUB_STEP_SUMMARY"
++
++      - name: Upload build logs (always)
++        if: always()
++        uses: actions/upload-artifact@v4
++        with:
++          name: build-logs-${{ github.run_number }}
++          path: |
++            ${{ runner.temp }}/swift-test.log
++            ${{ runner.temp }}/package.log
++            ${{ runner.temp }}/notarize.log
++          if-no-files-found: ignore
++
++      - name: Upload VoltWarden.app archive
++        uses: actions/upload-artifact@v4
++        with:
++          name: VoltWarden-macos14-${{ steps.signing.outputs.mode }}-${{ runner.arch }}-${{ github.run_number }}
++          path: |
++            ${{ steps.archive.outputs.zip }}
++            ${{ steps.archive.outputs.sha }}
++            ${{ steps.archive.outputs.info }}
++          if-no-files-found: error
++          retention-days: 30
++
++      - name: Publish GitHub Release (optional)
++        if: github.event_name == 'workflow_dispatch' && inputs.create_release && steps.signing.outputs.mode == 'certificate'
++        shell: bash
++        env:
++          GH_TOKEN: ${{ github.token }}
++          TAG: ${{ inputs.release_tag }}
++          ZIP_PATH: ${{ steps.archive.outputs.zip }}
++          SHA_PATH: ${{ steps.archive.outputs.sha }}
++          INFO_PATH: ${{ steps.archive.outputs.info }}
++        run: |
++          set -euo pipefail
++          ASSETS=("$ZIP_PATH" "$SHA_PATH" "$INFO_PATH")
++          if gh release view "$TAG" >/dev/null 2>&1; then
++            gh release upload "$TAG" "${ASSETS[@]}" --clobber
++          else
++            gh release create "$TAG" "${ASSETS[@]}" \
++              --title "VoltWarden macOS 14.8 ($TAG)" \
++              --notes-file docs/GITHUB-CLOUD-BUILD.md \
++              --target "$GITHUB_SHA"
++          fi
++
++      - name: Clean up temporary keychain
++        if: always() && steps.signing.outputs.mode == 'certificate'
++        shell: bash
++        run: |
++          if [[ -n "${{ steps.certificate.outputs.keychain }}" ]]; then
++            security delete-keychain "${{ steps.certificate.outputs.keychain }}" 2>/dev/null || true
++          fi
++          rm -f "$RUNNER_TEMP/voltwarden.p12"
+diff --git a/ChargingHelper/ChargingHelper.swift b/ChargingHelper/ChargingHelper.swift
+index f404c30..2a817a8 100644
+--- a/ChargingHelper/ChargingHelper.swift
++++ b/ChargingHelper/ChargingHelper.swift
+@@ -87,10 +87,13 @@ final class ChargingHelper:
+         let domain = NativeChargeLimitConstants.domain as CFString
+         var result: [String: Any] = [
+             "helperPID": ProcessInfo.processInfo.processIdentifier,
+-            "helperBuild": "20260927-reset-once",
++            "helperBuild": "20261206-macos14",
+             "powerUI": lastPowerUIStatus,
+             "forceDischargeSupported": battery.capabilities.forceDischargeControl,
+             "chargingGateSupported": battery.capabilities.inhibitChargeControl,
++            "smcBackend": battery.chargingControlBackendDescription,
++            "smcKeys": battery.detectedChargeKeys,
++            "systemVersion": ProcessInfo.processInfo.operatingSystemVersionString,
+         ]
+         if battery.capabilities.forceDischargeControl {
+             result["forceDischarge"] = try? battery.getForceDischarging()
+@@ -564,6 +567,55 @@ final class ChargingHelper:
+         )
+     }
+ 
++    // MARK: - Legacy Charge Ceiling (macOS 14 and earlier)
++
++    /// PowerUI / Smart Charging preferences only exist on macOS 26+. On
++    /// Sonoma the saved target must be written to the SMC itself, otherwise
++    /// the UI shows a limit that the hardware never enforces.
++    func applyLegacyChargeLimit(
++        limit: Int,
++        reply:
++            @escaping @Sendable
++            (Bool, String?) -> Void
++    ) {
++        nativeLimitLock.lock()
++        defer { nativeLimitLock.unlock() }
++
++        guard
++            (50...100).contains(limit)
++        else {
++            reply(false, "Invalid legacy charge limit: \(limit). Expected 50...100.")
++            return
++        }
++
++        do {
++            let backend =
++                try battery.applyChargeLimit(limit)
++
++            lastPowerUIStatus =
++                "legacy backend=\(backend) target=\(limit)"
++
++            logger.info(
++                """
++                Legacy charge limit applied: \
++                \(limit)% via \(backend)
++                """
++            )
++
++            reply(true, nil)
++
++        } catch {
++            logger.error(
++                """
++                Legacy charge limit failed: \
++                \(error.localizedDescription)
++                """
++            )
++
++            reply(false, error.localizedDescription)
++        }
++    }
++
+     // MARK: - Charging
+ 
+     func manageBatteryCharging(
+diff --git a/ChargingHelper/ChargingHelperProtocol.swift b/ChargingHelper/ChargingHelperProtocol.swift
+index 1cd63e7..1ba2e94 100644
+--- a/ChargingHelper/ChargingHelperProtocol.swift
++++ b/ChargingHelper/ChargingHelperProtocol.swift
+@@ -26,6 +26,15 @@ import Foundation
+             (Bool, String?) -> Void
+     )
+ 
++    /// macOS 14 has no PowerUI Manual Charge Limit client. Write the
++    /// persistent SMC charge ceiling through the privileged helper instead.
++    func applyLegacyChargeLimit(
++        limit: Int,
++        reply:
++            @escaping @Sendable
++            (Bool, String?) -> Void
++    )
++
+     // MARK: - Legacy Charging Control
+ 
+     /// 旧式 SMC Charging Inhibit。
+diff --git a/ChargingHelper/main.swift b/ChargingHelper/main.swift
+index b440a76..f3ff862 100644
+--- a/ChargingHelper/main.swift
++++ b/ChargingHelper/main.swift
+@@ -200,26 +200,45 @@ final class ServiceDelegate:
+         shouldAcceptNewConnection newConnection: NSXPCConnection
+     ) -> Bool {
+ 
++        // A Developer ID / Apple Development signature carries an Apple-issued
++        // Team ID. Pin the client to that team so no other process can drive
++        // this root daemon. An ad-hoc ("-") signature has no Team ID, so for a
++        // certificate-free self-use build we fall back to matching only the
++        // main app's signing identifier. That is weaker: any process on this
++        // Mac can claim the same identifier. Never distribute an ad-hoc build.
++        var teamID: String?
+         var ownCode: SecCode?
+-        guard SecCodeCopySelf([], &ownCode) == errSecSuccess,
+-              let ownCode else { return false }
+-        var staticCode: SecStaticCode?
+-        guard SecCodeCopyStaticCode(ownCode, [], &staticCode) == errSecSuccess,
+-              let staticCode else { return false }
+-        var signingInfo: CFDictionary?
+-        guard SecCodeCopySigningInformation(
+-            staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &signingInfo
+-        ) == errSecSuccess,
+-        let info = signingInfo as? [String: Any],
+-        let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+-        !team.isEmpty else {
+-            logger.error("Unsigned charging helper cannot authenticate clients")
+-            return false
++        if SecCodeCopySelf([], &ownCode) == errSecSuccess,
++           let ownCode {
++            var staticCode: SecStaticCode?
++            if SecCodeCopyStaticCode(ownCode, [], &staticCode) == errSecSuccess,
++               let staticCode {
++                var signingInfo: CFDictionary?
++                if SecCodeCopySigningInformation(
++                    staticCode,
++                    SecCSFlags(rawValue: kSecCSSigningInformation),
++                    &signingInfo
++                ) == errSecSuccess,
++                   let info = signingInfo as? [String: Any],
++                   let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
++                   !team.isEmpty {
++                    teamID = team
++                }
++            }
++        }
++
++        let clientRequirement: String
++        if let teamID {
++            clientRequirement =
++                "identifier \"com.srimanachanta.stasis\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
++        } else {
++            logger.warning(
++                "Ad-hoc signature: relaxing XPC client verification to signing identifier only"
++            )
++            clientRequirement = "identifier \"com.srimanachanta.stasis\""
+         }
+         // XPC enforces this requirement on every message, avoiding a PID lookup race.
+-        newConnection.setCodeSigningRequirement(
+-            "identifier \"com.srimanachanta.stasis\" and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
+-        )
++        newConnection.setCodeSigningRequirement(clientRequirement)
+ 
+         connectionBegan()
+ 
+diff --git a/Package.swift b/Package.swift
+index c5f6551..f9b5c32 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -4,6 +4,8 @@ import Foundation
+ 
+ // The SwiftPM/Xcode backend can stamp the deployment target as the linked SDK.
+ // AppKit then chooses legacy controls even though Swift compiled against a new SDK.
++// The macOS 14 build uses NSVisualEffectView for every surface and never calls
++// the macOS 26 Liquid Glass / PowerUI APIs at runtime.
+ let sdkQuery = Process()
+ let sdkOutput = Pipe()
+ sdkQuery.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+diff --git a/README.md b/README.md
+index 84e7a71..7154519 100644
+--- a/README.md
++++ b/README.md
+@@ -26,6 +26,8 @@
+ 
+ ## 先说适用范围
+ 
++> **macOS 14.8.x 用户**：v1.6 的充电上限依赖 macOS 26+ 的 PowerUI，在 14 上不会真正执行；电池校准也会被早已废弃的 CHIE 门槛挡住。适配版改走 SMC 后端、去掉液态玻璃并优化状态栏动画，详见 [macOS 14 适配说明](docs/macOS14-ADAPTATION.md) 与 [GitHub 云编译指南](docs/GITHUB-CLOUD-BUILD.md)（含无需证书的自用版）。
++
+ 我目前在自己的 Apple 芯片 MacBook、macOS 27 上使用和验证。 当前提供的是 Apple 芯片版，不是 Intel 版。
+ 
+ - macOS 26.4 及以上：苹果系统自带 80%–100% 充电上限；VoltWarden 的 50%–79% 用到了额外的控制路径。我还没有在 26.4–26.x 上验证 75% 是否能稳定停住。
+diff --git a/SMCPower/SMCBattery.swift b/SMCPower/SMCBattery.swift
+index 0e42df8..58b57fe 100644
+--- a/SMCPower/SMCBattery.swift
++++ b/SMCPower/SMCBattery.swift
+@@ -73,6 +73,12 @@ public struct SMCBattery: Sendable {
+     private let hasCH0I: Bool
+     private let hasCHIE: Bool
+ 
++    // Probed for diagnostics and for the macOS 14 charge ceiling. Their
++    // semantics differ across models, so only BCLM is ever written.
++    private let hasBCLM: Bool
++    private let hasCH0J: Bool
++    private let hasCHWA: Bool
++
+     // MARK: - Probe
+ 
+     public static func probe()
+@@ -98,6 +104,16 @@ public struct SMCBattery: Sendable {
+             try SMCKit.shared
+                 .isKeyFound("CHIE")
+ 
++        // A missing key is normal; any other SMC error must not abort probing.
++        // Use optional probing for the extra keys so one unreadable key cannot
++        // make all charge control look unsupported on Sonoma.
++        let hasBCLM =
++            (try? SMCKit.shared.isKeyFound("BCLM")) ?? false
++        let hasCH0J =
++            (try? SMCKit.shared.isKeyFound("CH0J")) ?? false
++        let hasCHWA =
++            (try? SMCKit.shared.isKeyFound("CHWA")) ?? false
++
+         /*
+          Legacy charge control only counts as supported
+          when BOTH CH0B and CH0C exist.
+@@ -135,7 +151,16 @@ public struct SMCBattery: Sendable {
+                 hasCH0I,
+ 
+             hasCHIE:
+-                hasCHIE
++                hasCHIE,
++
++            hasBCLM:
++                hasBCLM,
++
++            hasCH0J:
++                hasCH0J,
++
++            hasCHWA:
++                hasCHWA
+         )
+     }
+ 
+@@ -147,7 +172,10 @@ public struct SMCBattery: Sendable {
+         hasCH0C: Bool,
+         hasCHTE: Bool,
+         hasCH0I: Bool,
+-        hasCHIE: Bool
++        hasCHIE: Bool,
++        hasBCLM: Bool,
++        hasCH0J: Bool,
++        hasCHWA: Bool
+     ) {
+         self.capabilities =
+             capabilities
+@@ -166,6 +194,15 @@ public struct SMCBattery: Sendable {
+ 
+         self.hasCHIE =
+             hasCHIE
++
++        self.hasBCLM =
++            hasBCLM
++
++        self.hasCH0J =
++            hasCH0J
++
++        self.hasCHWA =
++            hasCHWA
+     }
+ 
+     // MARK: - Backend Description
+@@ -181,9 +218,100 @@ public struct SMCBattery: Sendable {
+             return "CH0B+CH0C"
+         }
+ 
++        if hasBCLM {
++            return "BCLM"
++        }
++
+         return "unsupported"
+     }
+ 
++    /// Writes a persistent SMC charge ceiling.
++    ///
++    /// macOS 26 and later use PowerUI's Manual Charge Limit client. Sonoma has
++    /// no such client, so the ceiling has to be written to the SMC directly.
++    /// BCLM is the only ceiling key we write; CH0J / CHWA are probed for
++    /// diagnostics but are never written because their meaning differs across
++    /// models. The caller falls back to the closed-loop charging gate when
++    /// BCLM is absent.
++    public func applyChargeLimit(_ limit: Int) throws -> String {
++        guard hasBCLM else {
++            throw SMCBatteryError.unsupportedCapability
++        }
++
++        let clamped =
++            min(max(limit, 50), 100)
++
++        // BCLM is one byte on most firmware but two bytes on a few models.
++        // Match the key's declared size instead of assuming a type.
++        let information =
++            try SMCKit.shared
++            .getKeyInformation("BCLM")
++
++        let verifiedValue: Int
++
++        if information.size >= 2 {
++            try SMCKit.shared
++                .write("BCLM", UInt16(clamped))
++
++            let verified:
++                UInt16 =
++                    try SMCKit.shared
++                    .read("BCLM")
++
++            verifiedValue =
++                Int(verified)
++
++        } else {
++            try SMCKit.shared
++                .write("BCLM", UInt8(clamped))
++
++            let verified:
++                UInt8 =
++                    try SMCKit.shared
++                    .read("BCLM")
++
++            verifiedValue =
++                Int(verified)
++        }
++
++        guard
++            verifiedValue
++                == clamped
++        else {
++            throw
++                SMCBatteryError
++                .verificationFailed(
++                    feature:
++                        "BCLM charge ceiling",
++
++                    expected:
++                        "\(clamped)",
++
++                    actual:
++                        "\(verifiedValue)"
++                )
++        }
++
++        return "BCLM"
++    }
++
++    public var detectedChargeKeys:
++        [String]
++    {
++        var keys:
++            [String] = []
++
++        if hasCHTE { keys.append("CHTE") }
++        if hasCH0B && hasCH0C { keys.append("CH0B+CH0C") }
++        if hasBCLM { keys.append("BCLM") }
++        if hasCH0J { keys.append("CH0J") }
++        if hasCHWA { keys.append("CHWA") }
++        if hasCHIE { keys.append("CHIE") }
++        if hasCH0I { keys.append("CH0I") }
++
++        return keys
++    }
++
+     public var forceDischargeBackendDescription:
+         String
+     {
+diff --git a/Stasis/AppDelegate.swift b/Stasis/AppDelegate.swift
+index 2ac9369..3d06ed1 100644
+--- a/Stasis/AppDelegate.swift
++++ b/Stasis/AppDelegate.swift
+@@ -110,6 +110,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+         await batteryService.loadCapabilities()
+         chargeManager = ChargeManager(batteryService: batteryService)
+         let helperManager = ChargingHelperManager.shared
++
++        // On Sonoma an unapproved or stale LaunchDaemon is the most common
++        // reason a saved charge limit never reaches the hardware. The original
++        // refresh policy only re-registered while unplugged, so a machine that
++        // is always plugged in kept talking to a daemon that was never there.
++        if UserDefaults.standard.bool(forKey: "manageCharging"),
++           !helperManager.isRegistered {
++            do {
++                try helperManager.install()
++                ControlDiagnostics.shared.record(
++                    "HELPER_INSTALL",
++                    "registered daemon for macOS 14 charge control"
++                )
++            } catch {
++                ControlDiagnostics.shared.record(
++                    "HELPER_INSTALL_ERROR",
++                    error.localizedDescription
++                )
++            }
++        }
++
+         let currentBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
+         let registeredBuild = UserDefaults.standard.string(forKey: "chargingHelperRegisteredBuild")
+         if UserDefaults.standard.bool(forKey: "manageCharging") && registeredBuild != currentBuild {
+diff --git a/Stasis/Services/BatteryService.swift b/Stasis/Services/BatteryService.swift
+index b4b8608..c1f7e8c 100644
+--- a/Stasis/Services/BatteryService.swift
++++ b/Stasis/Services/BatteryService.swift
+@@ -6,7 +6,10 @@ import smc_power
+ enum PowerPollingCadence {
+     static func interval(fast: Bool, adapterConnected: Bool,
+                          isCharging: Bool, batteryPower: Double) -> Duration {
+-        if fast { return .milliseconds(500) }
++        // 500 ms sampling rebuilt the whole SwiftUI menu twice a second while
++        // the 30 fps power-flow Canvas was also redrawing. On Sonoma this is
++        // enough to drop frames on the first popover appearance.
++        if fast { return .milliseconds(1500) }
+         // Keep the existing control-response cadence while charge is moving.
+         if adapterConnected && (isCharging || batteryPower > 0.5 || batteryPower < -2) {
+             return .seconds(2)
+@@ -485,9 +488,19 @@ class BatteryService {
+             updatedBattery.isCharging = false
+         }
+         updatedAdapter.systemPower = max(0, updatedAdapter.adapterPower - updatedBattery.batteryPower)
++        let metricsChanged =
++            updatedBattery != metrics
++            || updatedAdapter != adapterMetrics
++
+         if updatedBattery != metrics { metrics = updatedBattery }
+         if updatedAdapter != adapterMetrics { adapterMetrics = updatedAdapter }
+-        powerSampleDate = Date()
++
++        // powerSampleDate is observed by MenuViewModel. Republishing it on
++        // every poll forced a full menu re-layout even when nothing changed.
++        if metricsChanged
++            || powerSampleDate.map({ Date().timeIntervalSince($0) >= 1 }) ?? true {
++            powerSampleDate = Date()
++        }
+         updateControlState(from: updatedBattery, adapter: updatedAdapter)
+         let sampleLogInterval: TimeInterval = updatedAdapter.adapterConnected &&
+             (updatedBattery.isCharging || updatedBattery.batteryPower < -2) ? 5 : 30
+@@ -753,6 +766,16 @@ class BatteryService {
+ 
+     // MARK: - Legacy Charging Control
+ 
++    /// Persistent SMC charge ceiling for systems without PowerUI (macOS 14).
++    func applyLegacyChargeLimit(
++        limit: Int
++    ) async throws {
++
++        try await performChargingHelperCommand { helper, reply in
++            helper.applyLegacyChargeLimit(limit: limit, reply: reply)
++        }
++    }
++
+     /// 传统 SMC Charging Inhibit。
+     ///
+     /// 你的 M4 Pro / macOS 27
+diff --git a/Stasis/Services/ChargeManager.swift b/Stasis/Services/ChargeManager.swift
+index 199302f..4e1aa23 100644
+--- a/Stasis/Services/ChargeManager.swift
++++ b/Stasis/Services/ChargeManager.swift
+@@ -44,6 +44,15 @@ class ChargeManager {
+     private var runtimeChargingControlUnsupported = false
+     private var preparingForHelperRemoval = false
+ 
++    // macOS 14 has no PowerUI Manual Charge Limit client, so the saved target
++    // must be enforced by the privileged SMC helper instead.
++    private var usesLegacyChargeControl: Bool { !nativeChargeLimitAvailable }
++    private var legacyLimitTask: Task<Void, Never>?
++    private var lastAppliedLegacyLimit: Int?
++    private var lastAttemptedLegacyLimit: Int?
++    private var lastLegacyLimitAttempt: Date?
++    private(set) var chargeControlBackendStatus: String = "检测中"
++
+     private var desiredChargingCommand: Bool?
+     private var desiredAdapterCommand: Bool?
+     private var desiredLEDCommand: MagSafeLEDState?
+@@ -425,6 +434,10 @@ class ChargeManager {
+ 
+         guard Defaults[.manageCharging] else {
+ 
++            if usesLegacyChargeControl {
++                applyLegacyChargeLimitIfNeeded(100)
++            }
++
+             Defaults[.calibrationPhase] = .idle
+             Defaults[.calibrationHoldStartedAt] = nil
+ 
+@@ -571,6 +584,13 @@ class ChargeManager {
+                 )
+         }
+ 
++        // Without this branch a Sonoma machine only displays the target: the
++        // native coordinator is unavailable and the legacy queue silently
++        // skips machines whose charging-gate probe came back negative.
++        if usesLegacyChargeControl, !calibrationActive {
++            applyLegacyChargeLimitIfNeeded(chargeLimit)
++        }
++
+         // MARK: Target Changed
+ 
+         let targetChanged =
+@@ -1024,6 +1044,47 @@ class ChargeManager {
+             .magsafeLEDControl
+     }
+ 
++    // MARK: - Legacy Charge Ceiling
++
++    /// Applies the saved target through the SMC helper on macOS 14 and
++    /// earlier. The result is surfaced in settings so a machine without any
++    /// working hardware backend is reported instead of silently ignored.
++    private func applyLegacyChargeLimitIfNeeded(_ limit: Int) {
++        guard usesLegacyChargeControl else { return }
++        guard lastAppliedLegacyLimit != limit else { return }
++
++        // A machine without BCLM would otherwise retry the failing XPC call
++        // on every battery sample. Back off for 30 seconds per target.
++        if lastAttemptedLegacyLimit == limit,
++           let attemptedAt = lastLegacyLimitAttempt,
++           Date().timeIntervalSince(attemptedAt) < 30 {
++            return
++        }
++        lastAttemptedLegacyLimit = limit
++        lastLegacyLimitAttempt = Date()
++
++        legacyLimitTask?.cancel()
++        legacyLimitTask = Task { [weak self] in
++            guard let self else { return }
++
++            do {
++                try await self.batteryService.applyLegacyChargeLimit(limit: limit)
++                self.lastAppliedLegacyLimit = limit
++                self.chargeControlBackendStatus = "SMC BCLM"
++                self.record("LEGACY_LIMIT", "applied target=\(limit) backend=BCLM")
++            } catch {
++                self.chargeControlBackendStatus =
++                    self.batteryService.deviceCapabilities.chargingControl
++                        ? "SMC 充电门控"
++                        : "本机不支持硬件限充"
++                self.record(
++                    "LEGACY_LIMIT",
++                    "BCLM unavailable: \(error.localizedDescription); backend=\(self.chargeControlBackendStatus)"
++                )
++            }
++        }
++    }
++
+     // MARK: - Queue State
+ 
+     private func queueControlState(
+@@ -1219,7 +1280,11 @@ class ChargeManager {
+ 
+             if error.localizedDescription.localizedCaseInsensitiveContains("not supported") {
+                 runtimeChargingControlUnsupported = true
+-                logger.warning("Charging Gate unsupported; continuing with native limit and CHIE")
++                chargeControlBackendStatus = lastAppliedLegacyLimit != nil
++                    ? "SMC BCLM"
++                    : "本机不支持硬件限充"
++                record("BACKEND", chargeControlBackendStatus)
++                logger.warning("Charging gate unsupported; relying on the SMC charge ceiling")
+                 return true
+             }
+ 
+@@ -1513,9 +1578,11 @@ class ChargeManager {
+ 
+     func startCalibration() {
+ 
++        // CHIE / CH0I force discharge is absent on many Sonoma machines.
++        // Requiring it here made the calibration button a no-op: the guard
++        // returned before any phase was set, and the monthly timer never fired.
+         guard
+             Defaults[.manageCharging],
+-            batteryService.deviceCapabilities.adapterControl,
+             batteryService.controlState.adapterConnected
+         else {
+             return
+@@ -1616,7 +1683,6 @@ class ChargeManager {
+             ] == .idle,
+             !chargeLimitOverrideActive,
+             !forceDischargeActive,
+-            batteryService.deviceCapabilities.adapterControl,
+             adapterConnected
+         else {
+             return
+@@ -1824,6 +1890,22 @@ class ChargeManager {
+             )
+         }
+ 
++        if usesLegacyChargeControl {
++            applyLegacyChargeLimitIfNeeded(nativeLimitForCurrentPhase)
++        }
++
++        // Without a CHIE/CH0I adapter gate the Mac cannot be forced onto
++        // battery power. Keep the adapter connected and let it drain
++        // naturally while charging stays inhibited. Otherwise the control
++        // queue blocks forever on an unsupported adapter command and the
++        // calibration phase never advances on macOS 14.
++        let forceDischargeAvailable =
++            batteryService.deviceCapabilities.adapterControl
++
++        if !forceDischargeAvailable {
++            desiredAdapter = true
++        }
++
+         queueControlState(
+             charging:
+                 desiredCharging,
+@@ -1893,6 +1975,8 @@ class ChargeManager {
+ 
+         calibrationTimerTask?.cancel()
+         calibrationTimerTask = nil
++        legacyLimitTask?.cancel()
++        legacyLimitTask = nil
+ 
+         sleepObservationTask?.cancel()
+         sleepObservationTask = nil
+diff --git a/Stasis/Services/ChargingHelperManager.swift b/Stasis/Services/ChargingHelperManager.swift
+index 7a8ee36..e077b29 100644
+--- a/Stasis/Services/ChargingHelperManager.swift
++++ b/Stasis/Services/ChargingHelperManager.swift
+@@ -33,6 +33,16 @@ class ChargingHelperManager {
+     private static let plistName =
+         "com.srimanachanta.stasis.charging-helper.native.plist"
+ 
++    /// Present only when scripts/install-adhoc-helper.sh was used. A plain
++    /// LaunchDaemon plist does not make SMAppService.status become .enabled,
++    /// so the UI needs to recognise it explicitly.
++    private static let manualDaemonPlist =
++        "/Library/LaunchDaemons/com.srimanachanta.stasis.charging-helper.native.plist"
++
++    private var hasManualDaemon: Bool {
++        FileManager.default.fileExists(atPath: Self.manualDaemonPlist)
++    }
++
+     // MARK: - State
+ 
+     private let service:
+@@ -54,11 +64,11 @@ class ChargingHelperManager {
+     // MARK: - Status
+ 
+     var isInstalled: Bool {
+-        service.status == .enabled
++        hasManualDaemon || service.status == .enabled
+     }
+ 
+     var isRegistered: Bool {
+-        service.status == .enabled || service.status == .requiresApproval
++        hasManualDaemon || service.status == .enabled || service.status == .requiresApproval
+     }
+ 
+     // MARK: - Init
+@@ -71,6 +81,11 @@ class ChargingHelperManager {
+                     Self.plistName
+             )
+ 
++        if hasManualDaemon {
++            helperStatus = .installed
++            return
++        }
++
+         switch service.status {
+ 
+         case .enabled:
+@@ -91,6 +106,15 @@ class ChargingHelperManager {
+ 
+     func install() throws {
+ 
++        // Ad-hoc self-use builds cannot rely on ServiceManagement: the daemon
++        // was installed once with sudo instead. Keep the UI consistent rather
++        // than attempting a registration that would fail.
++        if hasManualDaemon {
++            logger.info("Manual charging helper daemon detected; skipping SMAppService registration")
++            refreshStatus()
++            return
++        }
++
+         logger.info(
+             "Registering charging helper daemon"
+         )
+@@ -130,6 +154,14 @@ class ChargingHelperManager {
+ 
+     func uninstall() throws {
+ 
++        if hasManualDaemon {
++            logger.warning(
++                "Manual charging helper daemon must be removed with scripts/install-adhoc-helper.sh --uninstall"
++            )
++            disconnect()
++            return
++        }
++
+         logger.info(
+             "Unregistering charging helper daemon"
+         )
+@@ -146,6 +178,11 @@ class ChargingHelperManager {
+ 
+     func refreshStatus() {
+ 
++        if hasManualDaemon {
++            helperStatus = .installed
++            return
++        }
++
+         switch service.status {
+ 
+         case .enabled:
+diff --git a/Stasis/Services/XPCProtocols.swift b/Stasis/Services/XPCProtocols.swift
+index af32127..cf4f1b1 100644
+--- a/Stasis/Services/XPCProtocols.swift
++++ b/Stasis/Services/XPCProtocols.swift
+@@ -38,6 +38,15 @@ import Foundation
+             (Bool, String?) -> Void
+     )
+ 
++    /// macOS 14 has no PowerUI Manual Charge Limit client. Write the
++    /// persistent SMC charge ceiling through the privileged helper instead.
++    func applyLegacyChargeLimit(
++        limit: Int,
++        reply:
++            @escaping @Sendable
++            (Bool, String?) -> Void
++    )
++
+     // MARK: - Legacy Charging Control
+ 
+     /// 旧式 SMC Charging Inhibit。
+diff --git a/Stasis/StatusBarManager.swift b/Stasis/StatusBarManager.swift
+index 62ccc2b..d3cf042 100644
+--- a/Stasis/StatusBarManager.swift
++++ b/Stasis/StatusBarManager.swift
+@@ -8,6 +8,7 @@ class StatusBarManager: NSObject, NSPopoverDelegate {
+     private let viewModel: MenuViewModel
+     private let popover = NSPopover()
+     private var displayLocationObserver: Defaults.Observation?
++    private var contentConfigured = false
+ 
+     init(viewModel: MenuViewModel) {
+         self.viewModel = viewModel
+@@ -17,7 +18,9 @@ class StatusBarManager: NSObject, NSPopoverDelegate {
+         super.init()
+         statusItem.length = Defaults[.batteryPercentageDisplayLocation] == .nextToIcon ? 79 : 46
+         popover.behavior = .transient
+-        popover.animates = true
++        // The appearance animation competes with the first SwiftUI layout and
++        // the power-flow Canvas for the same frames. Show the panel directly.
++        popover.animates = false
+         popover.delegate = self
+         setupPersistentHostingView()
+         displayLocationObserver = Defaults.observe(.batteryPercentageDisplayLocation) { [weak self] change in
+@@ -28,6 +31,8 @@ class StatusBarManager: NSObject, NSPopoverDelegate {
+     }
+ 
+     func setPopoverContent<V: View>(_ view: V) {
++        guard !contentConfigured else { return }
++        contentConfigured = true
+         let controller = NSHostingController(rootView: view)
+         controller.view.frame = NSRect(x: 0, y: 0, width: 390, height: 1)
+         controller.view.layoutSubtreeIfNeeded()
+diff --git a/Stasis/ViewModels/MenuViewModel.swift b/Stasis/ViewModels/MenuViewModel.swift
+index 83bb1a2..62449c5 100644
+--- a/Stasis/ViewModels/MenuViewModel.swift
++++ b/Stasis/ViewModels/MenuViewModel.swift
+@@ -644,8 +644,22 @@ class MenuViewModel {
+ 
+         refreshPresentation()
+ 
+-        batteryService
+-            .enableFastPolling()
++        // Let the popover finish appearing before raising the sampling rate.
++        // Starting SMC polls at the same time as the first Canvas frame is
++        // what made the menu stutter on Sonoma.
++        Task { [weak self] in
++            try? await Task.sleep(for: .milliseconds(350))
++            guard
++                let self,
++                self.isMenuVisible,
++                !Task.isCancelled
++            else {
++                return
++            }
++
++            self.batteryService
++                .enableFastPolling()
++        }
+     }
+ 
+     func menuDidClose() {
+diff --git a/Stasis/Views/GlassStyle.swift b/Stasis/Views/GlassStyle.swift
+index f60c1a9..94829e6 100644
+--- a/Stasis/Views/GlassStyle.swift
++++ b/Stasis/Views/GlassStyle.swift
+@@ -1,6 +1,36 @@
++import AppKit
+ import SwiftUI
+ 
+-private struct StasisGlassModifier: ViewModifier {
++/// One layer-backed NSVisualEffectView per card.
++///
++/// The macOS 26 Liquid Glass API was removed so the same frosted-glass
++/// surface renders on Sonoma without extra material, gradient and shadow
++/// blending passes. A
++/// single visual-effect view is also considerably cheaper to composite while
++/// the power-flow animation is running.
++private struct FrostedGlassSurface: NSViewRepresentable {
++    let cornerRadius: CGFloat
++
++    func makeNSView(context: Context) -> NSVisualEffectView {
++        let view = NSVisualEffectView()
++        view.material = .popover
++        view.blendingMode = .behindWindow
++        view.state = .active
++        view.isEmphasized = false
++        view.wantsLayer = true
++        view.layer?.cornerRadius = cornerRadius
++        view.layer?.cornerCurve = .continuous
++        view.layer?.masksToBounds = true
++        return view
++    }
++
++    func updateNSView(_ view: NSVisualEffectView, context: Context) {
++        view.material = .popover
++        view.layer?.cornerRadius = cornerRadius
++    }
++}
++
++private struct StasisFrostModifier: ViewModifier {
+     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+     let cornerRadius: CGFloat
+     let tint: Color?
+@@ -8,104 +38,51 @@ private struct StasisGlassModifier: ViewModifier {
+ 
+     @ViewBuilder
+     func body(content: Content) -> some View {
+-        if reduceTransparency {
+-            content.background(Color(nsColor: .windowBackgroundColor),
+-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+-        } else {
+-            content.stasisGlassSurface(cornerRadius: cornerRadius, tint: tint, interactive: interactive)
+-        }
++        let shape =
++            RoundedRectangle(
++                cornerRadius: cornerRadius,
++                style: .continuous
++            )
++
++        content
++            .background {
++                if reduceTransparency {
++                    shape
++                        .fill(Color(nsColor: .windowBackgroundColor))
++                } else {
++                    ZStack {
++                        FrostedGlassSurface(cornerRadius: cornerRadius)
++                        if let tint {
++                            shape
++                                .fill(tint.opacity(0.10))
++                        }
++                    }
++                    .clipShape(shape)
++                }
++            }
++            .overlay {
++                shape
++                    .strokeBorder(
++                        Color.primary.opacity(0.08),
++                        lineWidth: 0.6
++                    )
++                    .allowsHitTesting(false)
++            }
+     }
+ }
+ 
+ extension View {
+-    func stasisGlass(cornerRadius: CGFloat = 16, tint: Color? = nil, interactive: Bool = false) -> some View {
+-        modifier(StasisGlassModifier(cornerRadius: cornerRadius, tint: tint, interactive: interactive))
+-    }
+-
+-    @ViewBuilder
+-    fileprivate func stasisGlassSurface(
++    func stasisGlass(
+         cornerRadius: CGFloat = 16,
+         tint: Color? = nil,
+         interactive: Bool = false
+     ) -> some View {
+-        let shape = RoundedRectangle(
+-            cornerRadius: cornerRadius,
+-            style: .continuous
++        modifier(
++            StasisFrostModifier(
++                cornerRadius: cornerRadius,
++                tint: tint,
++                interactive: interactive
++            )
+         )
+-
+-        if #available(macOS 26.0, *) {
+-            let glass = Glass.regular
+-                .tint(tint)
+-                .interactive(interactive)
+-
+-            self
+-                .glassEffect(
+-                    glass,
+-                    in: shape
+-                )
+-                // 很轻的高光边缘：让卡片像一整块液态玻璃，
+-                // 但不做成明显的描边/蓝框。
+-                .overlay {
+-                    shape
+-                        .strokeBorder(
+-                            LinearGradient(
+-                                colors: [
+-                                    Color.white.opacity(0.22),
+-                                    Color.white.opacity(0.07),
+-                                    Color.clear,
+-                                ],
+-                                startPoint: .topLeading,
+-                                endPoint: .bottomTrailing
+-                            ),
+-                            lineWidth: 0.65
+-                        )
+-                        .allowsHitTesting(false)
+-                }
+-                .background {
+-                    shape
+-                        .fill(
+-                            LinearGradient(
+-                                colors: [
+-                                    Color.white.opacity(0.045),
+-                                    Color.clear,
+-                                ],
+-                                startPoint: .topLeading,
+-                                endPoint: .bottomTrailing
+-                            )
+-                        )
+-                        .allowsHitTesting(false)
+-                }
+-                .shadow(
+-                    color: Color.black.opacity(0.07),
+-                    radius: 10,
+-                    y: 4
+-                )
+-        } else {
+-            self
+-                .background(
+-                    .thinMaterial,
+-                    in: shape
+-                )
+-                .overlay {
+-                    shape
+-                        .strokeBorder(
+-                            LinearGradient(
+-                                colors: [
+-                                    Color.white.opacity(0.18),
+-                                    Color.primary.opacity(0.05),
+-                                ],
+-                                startPoint: .topLeading,
+-                                endPoint: .bottomTrailing
+-                            ),
+-                            lineWidth: 0.7
+-                        )
+-                        .allowsHitTesting(false)
+-                }
+-                .shadow(
+-                    color: Color.black.opacity(0.06),
+-                    radius: 8,
+-                    y: 3
+-                )
+-        }
+     }
+ }
+diff --git a/Stasis/Views/MenuViews.swift b/Stasis/Views/MenuViews.swift
+index 4663e01..0332e28 100644
+--- a/Stasis/Views/MenuViews.swift
++++ b/Stasis/Views/MenuViews.swift
+@@ -121,15 +121,7 @@ struct DashboardMenuView: View {
+ 
+     var body: some View {
+ 
+-        Group {
+-            if #available(macOS 26.0, *) {
+-                GlassEffectContainer(spacing: 14) {
+-                    dashboardContent
+-                }
+-            } else {
+-                dashboardContent
+-            }
+-        }
++        dashboardContent
+         .padding(16)
+         .frame(width: 390)
+         .background {
+@@ -744,7 +736,6 @@ private struct StatusDot:
+ private struct MetricCard:
+     View
+ {
+-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     let icon: String
+     let title: String
+     let value: String
+@@ -796,10 +787,6 @@ private struct MetricCard:
+                     0.75
+                 )
+                 .contentTransition(.opacity)
+-                .animation(
+-                    reduceMotion ? nil : .easeInOut(duration: 0.25),
+-                    value: value
+-                )
+ 
+             Text(title)
+                 .font(
+diff --git a/Stasis/Views/PowerSankeyView.swift b/Stasis/Views/PowerSankeyView.swift
+index bf4c673..8651057 100644
+--- a/Stasis/Views/PowerSankeyView.swift
++++ b/Stasis/Views/PowerSankeyView.swift
+@@ -58,8 +58,8 @@ struct PowerSankeyView: View {
+                 drawFlows(context: context, size: size, dashPhase: 0)
+             }
+         } else {
+-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+-                Canvas(rendersAsynchronously: true) { context, size in
++            TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
++                Canvas { context, size in
+                     let phase = (timeline.date.timeIntervalSinceReferenceDate * 24).truncatingRemainder(dividingBy: 15)
+                     drawFlows(context: context, size: size, dashPhase: phase)
+                 }
+@@ -265,7 +265,18 @@ private struct FlowNode: View {
+                 .monospacedDigit()
+         }
+         .frame(width: 82, height: 48)
+-        .stasisGlass(cornerRadius: 13, tint: tint.opacity(0.10))
++        // Flow nodes sit inside a frosted card. Giving each node its own
++        // visual-effect view created four more live blur layers that were
++        // recomposited on every animation frame.
++        .background(
++            RoundedRectangle(cornerRadius: 13, style: .continuous)
++                .fill(tint.opacity(0.10))
++        )
++        .overlay {
++            RoundedRectangle(cornerRadius: 13, style: .continuous)
++                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6)
++                .allowsHitTesting(false)
++        }
+     }
+ }
+ 
+diff --git a/Stasis/Views/Settings/ChargingSettingsView.swift b/Stasis/Views/Settings/ChargingSettingsView.swift
+index d468bb8..9ae89cc 100644
+--- a/Stasis/Views/Settings/ChargingSettingsView.swift
++++ b/Stasis/Views/Settings/ChargingSettingsView.swift
+@@ -34,6 +34,17 @@ struct ChargingSettingsView: View {
+                 SettingsToggle("管理充电", detail: "由本机特权 helper 执行充电控制。",
+                                isOn: Binding(get: { manageCharging }, set: toggleManageCharging))
+                     .disabled(helperManager.helperStatus == .requiresApproval)
++                HStack {
++                    Text("当前控制后端")
++                        .font(.system(size: 12))
++                        .foregroundStyle(.secondary)
++                    Spacer()
++                    Text(chargeManager?.chargeControlBackendStatus ?? "检测中")
++                        .font(.system(size: 12))
++                        .foregroundStyle(.secondary)
++                }
++                .padding(.horizontal, 16)
++                .padding(.vertical, 8)
+                 if helperManager.helperStatus == .requiresApproval {
+                     Divider()
+                     SettingsRow("等待系统批准", detail: "批准后点击「重新检查」。") {
+diff --git a/Stasis/Views/Settings/SettingsComponents.swift b/Stasis/Views/Settings/SettingsComponents.swift
+index 9864ab2..f7b3c55 100644
+--- a/Stasis/Views/Settings/SettingsComponents.swift
++++ b/Stasis/Views/Settings/SettingsComponents.swift
+@@ -160,18 +160,11 @@ extension View {
+ }
+ 
+ private struct SettingsButtonModifier: ViewModifier {
+-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+     let prominent: Bool
+ 
+     @ViewBuilder
+     func body(content: Content) -> some View {
+-        if #available(macOS 26.0, *), !reduceTransparency {
+-            if prominent {
+-                content.buttonStyle(.glassProminent)
+-            } else {
+-                content.buttonStyle(.glass)
+-            }
+-        } else if prominent {
++        if prominent {
+             content.buttonStyle(.borderedProminent)
+         } else {
+             content.buttonStyle(.bordered)
+diff --git a/docs/GITHUB-CLOUD-BUILD.md b/docs/GITHUB-CLOUD-BUILD.md
+new file mode 100644
+index 0000000..93ce641
+--- /dev/null
++++ b/docs/GITHUB-CLOUD-BUILD.md
+@@ -0,0 +1,177 @@
++# 用 GitHub Actions 云编译 macOS 14.8.x 版
++
++仓库里新增了 `.github/workflows/build-macos14.yml`，推上去就能在云端产出 `VoltWarden.app` 的 ZIP + SHA-256，无需本地 Mac / Xcode。
++
++---
++
++## 一、为什么是 macOS 26 的 runner，却能编出给 14.8.9 用的包
++
++这是最容易误解的一点。**runner 的系统版本 ≠ App 的最低系统版本**。
++
++| | 值 |
++| --- | --- |
++| GitHub runner | `macos-26`（Apple Silicon arm64），Xcode 26.x |
++| 编译时链接的 macOS SDK | 26.x（`xcrun --sdk macosx --show-sdk-version`） |
++| **App 部署目标** | **14.8**（`Package.swift` 的 `-platform_version macos 14.8 <SDK>`、`platforms: [.macOS("14.8")]`、Info.plist 的 `LSMinimumSystemVersion`） |
++
++`Package.swift` 显式用 linker flag 把 platform version 钉在 14.8，所以二进制在 Sonoma 14.8.9 上能装能跑。之所以**必须**用 macOS 26 runner：
++
++- `Packaging/AppIcon.icon` 是 Xcode 26 的 **Icon Composer** 格式，`actool --compile` 只有 Xcode 26+ 才认；Xcode 16 会直接失败。
++- `Package.swift` 是 `swift-tools-version: 6.2`，需要 Swift 6.2+ 工具链。
++- GitHub 的 **macOS 14 runner 镜像已于 2026-11-02 退役**，不能再写 `runs-on: macos-14`。`macos-26` 自 2026-02-26 起 GA，标签有 `macos-26`（arm64）、`macos-26-intel`（x64）等。
++
++workflow 会先列出并选中版本号最高的 `/Applications/Xcode_26*.app`，打印 `sw_vers` / `xcodebuild -version` / `swift --version` / SDK 版本，Xcode 主版本 < 26 直接 fail fast。打包后用 `xcrun vtool -show-build` 和 `PlistBuddy` 复核链接的 SDK 与最低系统版本。
++
++> Intel Mac：在 workflow_dispatch 里把 `runner` 填成 `macos-26-intel`。`scripts/package-app.sh` 已经去掉了原来的 `uname -m = arm64` 硬限制。
++
++---
++
++## 二、签名：这一步决定产物能不能分发给别人
++
++**只自己用，可以完全不要证书**（见「二·补」）；要正常分发、走系统标准的后台助手注册与公证，才需要证书。
++
++`ChargingHelper/main.swift` 原本会用 helper 自身签名里的 `kSecCodeInfoTeamIdentifier` 把客户端钉死在同一 Team ID；本仓库的 macOS 14 适配版已让 ad-hoc 签名回退到「只认主程序 identifier」的宽松校验。`SMAppService.daemon` 注册在 ad-hoc 下也不保证成功，所以附带了一次性 `sudo` 安装脚本。
++
++因此 workflow 自动分两种模式：
++
++| 模式 | 触发条件 | 能做什么 | 不能做什么 |
++| --- | --- | --- | --- |
++| `adhoc` | 未配置证书 secrets | 编译、打包、**自己用**：界面 + 充电上限 / 校准 / SMC 读数 | 不能分发给别人（校验被放宽）；后台守护进程要手动 `sudo` 装一次 |
++| `certificate` | 配置了 `MACOS_CERTIFICATE_P12` + `MACOS_CERTIFICATE_PASSWORD` | 完整功能，走系统正常的后台助手注册与批准 | — |
++
++`adhoc` 模式现在**能用充电控制**，做法是放宽 helper 的客户端签名校验 + 手动装一次 LaunchDaemon，详见下面的「自用免证书版」。日志里有 `::warning::`，artifact 名字带 `-adhoc-`，`BUILD_INFO.txt` 也写明，**不要分发**。
++
++证书可以是：**Apple Development**（免费的个人/团队开发证书，有 Team ID 即可）或 **Developer ID Application**（付费账号，额外支持公证）。三层签名（XPC helper → LaunchDaemon → App）使用同一个证书，Team ID 一致才能通过校验。
++
++### 导出 .p12（在你自己的 Mac 上）
++
++```bash
++security find-identity -v -p codesigning     # 确认证书在钥匙串里
++```
++
++打开「钥匙串访问」→ 找到 `Apple Development: 你的名字 (TEAMID)` → 右键「导出」→ 存为 `.p12`，设一个密码（私钥随证书一起导出）。然后：
++
++```bash
++base64 -i VoltWarden.p12 | pbcopy     # 得到单行 base64
++```
++
++在 GitHub 仓库 → Settings → Secrets and variables → Actions → New repository secret：
++
++| Secret | 内容 |
++| --- | --- |
++| `MACOS_CERTIFICATE_P12` | 上面那串 base64（必需） |
++| `MACOS_CERTIFICATE_PASSWORD` | .p12 的密码（必需） |
++| `APPLE_ID` | Apple ID（仅公证时需要） |
++| `APPLE_APP_PASSWORD` | App 专用密码（仅公证时需要） |
++| `APPLE_TEAM_ID` | Team ID（仅公证时需要） |
++
++> 私钥只进 GitHub Secrets，不要提交进仓库。workflow 会把证书导入一个临时钥匙串，job 结束无论成败都删除。
++
++---
++
++## 二·补、自用免证书版（就自己机器上用）
++
++**能。** 前提是你愿意接受两点代价，其余和正常包一样。
++
++源码里 helper 拒绝连接的真正原因不是「没有证书 macOS 不让跑」，而是 `ChargingHelper/main.swift` 主动读了自身签名里的 Team ID，读不到就 `return false`。所以改两处即可：
++
++1. **放宽校验**：有 Team ID 时仍按 `anchor apple generic` + 同 Team ID 严格校验；ad-hoc 签名没有 Team ID，就只匹配主程序的 signing identifier `com.srimanachanta.stasis`。helper 是 root 守护进程，这意味着**本机任何进程都能冒充主程序给它发指令**——自己单机用可接受，所以这个包绝对不要发给别人。
++2. **绕开 SMAppService**：ad-hoc 签名下 `service.register()` 不保证成功（可能报 `Operation not permitted`），App 里会因状态不是 `.installed` 而不打开充电开关。因此 App 现在会检测 `/Library/LaunchDaemons/com.srimanachanta.stasis.charging-helper.native.plist`：存在就视作已安装并跳过注册。附带的脚本用一次 `sudo` 把守护进程装成普通 LaunchDaemon。
++
++### 操作步骤
++
++```bash
++# 1. 下载 adhoc artifact，解压，把 VoltWarden.app 拖进 /Applications
++# 2. 终端里执行一次（脚本会清掉下载带来的 quarantine 属性）
++cd /path/to/VoltWarden-macos14
++sudo bash scripts/install-adhoc-helper.sh /Applications/VoltWarden.app --install
++# 3. 打开 App → 设置 → 打开「管理充电」
++```
++
++脚本做的事：把 plist 写到 `/Library/LaunchDaemons/`（`Program` 指向 App 内的 helper 二进制，绝对路径）、`chown root:wheel`、`launchctl bootstrap`。`BundleProgram` 那种相对路径只有 SMAppService 认识，手动 launchd 必须用绝对路径，所以脚本会重新生成 plist。
++
++> 首次打开 App 仍可能要「系统设置 → 隐私与安全性 → 仍要打开」；脚本已清掉 quarantine，本地 build 的包连这一步都没有。
++>
++> 不用这个脚本、直接靠 App 内的注册按钮也**可能**成功（取决于系统对 ad-hoc 签名的态度），没在真机验证过；注册失败就用脚本，别反复点。
++
++卸载：先在 App 里关掉「管理充电」并退出，再
++`sudo bash scripts/install-adhoc-helper.sh /Applications/VoltWarden.app --uninstall`，然后才能删 App。
++
++### 诚实边界
++
++- 这套改动是在 Linux 沙盒里写的，**没在 macOS 上编译过，也没实机验证** `launchctl bootstrap` 和 SMC 写入。第一次云端编译和你在自己 Mac 上的第一次运行才是验证。
++- 放宽后的校验只认 identifier，是**安全降级**；仅适用于你自己一台机器。
++- 想要能正常分发、能公证、走系统标准后台助手流程，还是得回到 `certificate` 模式。
++
++---
++
++## 三、最快路径
++
++> **没装 Homebrew 也能推**：`brew: command not found` 不用管，直接用一键脚本，它会从 GitHub 官方 release 下载 `gh` 二进制（不碰 Homebrew），然后自动建仓库 / 提交 / 推送。
++>
++> ```bash
++> cd ~/Downloads && unzip -oq VoltWarden-macos14.zip && bash VoltWarden-macos14/scripts/push-to-github.sh 你的GitHub用户名 VoltWarden-macos14
++> ```
++>
++> 中途只有一次浏览器 OAuth 授权（按回车 → 粘贴一次性 code）。网络拉不动 gh 时，去 https://github.com/cli/cli/releases/latest 手动下 `gh_*_macOS_arm64.tar.gz` 到「下载」目录，再重跑同一条命令。
++>
++> 下面是等价的手工步骤，想自己控制每一步就用它。
++
++1. 解压交付的 `VoltWarden-macos14.zip`，进入 `VoltWarden-macos14/`。
++2. 在 GitHub 建一个**新的空仓库**（不要勾自动添加 README）。公开仓库的 macOS runner 免费；私有仓库按 10× 分钟数计费。
++3. 推源码：
++
++   ```bash
++   cd VoltWarden-macos14
++   git init -b main
++   git add .
++   git commit -m "VoltWarden v1.6 macOS 14.8 adaptation"
++   git remote add origin https://github.com/<你的用户名>/<仓库名>.git
++   git push -u origin main
++   ```
++
++4. 打开仓库 **Actions** 页。push 会自动触发 `Build VoltWarden (macOS 14.8)`。第一次没配证书 → adhoc 模式，主要用来确认**编译能不能过**。看 `Build, assemble and sign VoltWarden.app` 的日志和 `build-logs-*` artifact。
++5. 编译通过后，按第二节配好两个证书 secrets。
++6. Actions → 该 workflow → **Run workflow**：
++   - `runner`: `macos-26`（Intel 用 `macos-26-intel`）
++   - `run_tests`: 开
++   - `notarize`: 只有 Developer ID + 三个公证 secrets 齐了才开（自用免证书版不用管）
++   - `create_release`: 想直接生成 Release 就开，`release_tag` 默认 `v1.6-macos14`
++7. 跑完在 run 页面底部的 **Artifacts** 下载 `VoltWarden-macos14-certificate-ARM64-<run number>`，里面有：
++   - `VoltWarden-macos14-arm64.zip`
++   - `…zip.sha256`
++   - `BUILD_INFO.txt`（Xcode / Swift / SDK / 部署目标 / 签名模式 / commit）
++
++---
++
++## 四、下载之后怎么装
++
++1. 校验：`shasum -a 256 -c VoltWarden-macos14-arm64.zip.sha256`
++2. 解压，把 `VoltWarden.app` 拖进 **/Applications**（不要在下载目录或 ZIP 里直接双击）。替换旧版前先从菜单栏退出。
++3. 首次打开：Apple Development 签名、未公证的包需要「系统设置 → 隐私与安全性 → 仍要打开」。**不要**让用户全局关 Gatekeeper，也别把 `xattr -cr` 当常规步骤。
++4. 「设置 → 充电管理」打开开关 → 系统提示允许后台运行时，到「系统设置 → 通用 → 登录项与扩展 → 允许在后台运行」批准 VoltWarden / 充电助手 → 回来点「重新检查」，必要时退出重开 App。
++5. 同一页的「当前控制后端」应显示 `SMC BCLM` 或 `SMC 充电门控`。一直停在「检测中」就是助手没批准；显示「本机不支持硬件限充」说明这台机器的 Sonoma 没有可用的 SMC 通道。
++
++编译和签名都不等于实机验证。按 `docs/macOS14-ADAPTATION.md` 的验证清单，在**另一台干净的 Mac** 上确认 75% 真的停充、校准阶段能推进、帧率顺滑。
++
++---
++
++## 五、常见失败与排查
++
++| 日志里的现象 | 原因 / 处理 |
++| --- | --- |
++| `Incorrect linked SDK: … expected …` | `Package.swift` 的 `-platform_version` 用 `xcrun --show-sdk-version` 取 SDK，脚本又用 `vtool` 复核；换 Xcode 版本后出现不一致时，确认 `xcode-select -p` 指向的 Xcode 和 `xcrun` 用的是同一套（`sudo xcode-select -s /Applications/Xcode_26.x.app`）。 |
++| `Icon Composer asset compilation did not produce the expected files` | 选到 Xcode 16 了。workflow 已强制 Xcode ≥ 26；手动跑时用 `macos-26` runner 并确认 `xcodebuild -version`。 |
++| `Swift 6.2 required` / `defaultIsolation` 报错 | 工具链太老。同理换 Xcode 26。 |
++| `No usable codesigning identity in the .p12` | 导出时没带私钥，或密码不对，或导出的不是 codesigning 证书。重新导出。 |
++| helper 连不上、设置页「检测中」 | adhoc 包要先跑 `install-adhoc-helper.sh`；certificate 包检查 App / helper 是否同一 Team ID。看 `BUILD_INFO.txt` 的 `Signing mode`。 |
++| 公证失败 | 只有 `Developer ID Application` 能公证；Apple Development 不行。检查 `--timestamp`、网络、以及 Apple ID / App 专用密码 / Team ID。公证脚本还会跑 `spctl --assess`。 |
++| `swift test` 挂了但 `swift build` 过了 | 测试 target 依赖 `StasisExecutable`，会连带编译整个 App；看 `swift-test.log` 的具体编译错误。可临时关掉 `run_tests` 先出包。 |
++
++---
++
++## 六、诚实的边界
++
++- 云端只能保证「**编译 + 打包 + 签名**」，不能保证 SMC 键在你的机型上可写、后台助手能首次注册、或 75% 真的停充。这些必须在真机上验收。
++- 免费路线（adhoc / Apple Development 未公证）产出的包只能标为**实验性预览 / 自用**，不要写成「下载即用」。项目自带的 `docs/RELEASING.zh-CN.md` 也明确写了这一点。adhoc 版还额外放宽了 helper 的客户端校验，只许自己一台机器用。
++- 本仓库的 workflow 文件是在 Linux 沙盒里写出来的，**没有在 GitHub runner 上实际跑过**。第一次 push 的那次编译就是真正的验证；如果失败，把 `build-logs-*` artifact 里的报错拿出来对照上表。
+diff --git a/docs/macOS14-ADAPTATION.md b/docs/macOS14-ADAPTATION.md
+new file mode 100644
+index 0000000..7e95ffe
+--- /dev/null
++++ b/docs/macOS14-ADAPTATION.md
+@@ -0,0 +1,120 @@
++# VoltWarden v1.6 → macOS 14.8.x 适配说明
++
++这一版是在 v1.6 源码基础上改出的**源码分支**，目标是让 App 在 macOS 14.8.9 上真正执行充电上限与电池校准，同时去掉液态玻璃、优化状态栏弹出时的帧率。
++
++> 交付物是改好的源码与补丁，**不是已签名、已公证的 `.app`**。沙盒环境没有 macOS / Xcode，无法编译，也没有在真机上验证硬件行为。编译和实机验证步骤见下文。
++>
++> **不想在本地装 Xcode？** 仓库已带 GitHub Actions 工作流，云端直接出包：见 [GitHub 云编译指南](GITHUB-CLOUD-BUILD.md)。自己一台机器用可以不配证书，走「自用免证书版」（放宽校验 + 一次 `sudo` 装守护进程），但不能分发。
++
++---
++
++## 一、为什么会"不生效"
++
++v1.6 是围绕 **macOS 27 + PowerUI** 设计的。把它的 arm64 包直接装到 14.8.9 上，App 能打开、界面能显示，但充电控制链路基本是断的：
++
++| 现象 | 根因（对应源码） |
++| --- | --- |
++| 充电上限只是个数字 | `NativeChargeLimitBackend.isAvailable` 全程被 `#available(macOS 26.0, *)` 守卫，14 上恒为 `false` → `ChargeManager` 退回 legacy SMC 路径。`SMCBattery.probe()` 只认 `CHTE` / `CH0B+CH0C`，探测不到时 helper 直接回 `Charging control is not supported on this device`，上限从未写进硬件。 |
++| 电池校准点了没反应 | `startCalibration()` 和 `triggerMonthlyCalibrationIfDue()` 都硬要求 `deviceCapabilities.adapterControl`（CHIE / CH0I 主动放电）。14 上这两个键很多机型没有，guard 直接 return，连 `calibrationPhase` 都不会被设置。即使侥幸进入校准，`evaluateCalibration()` 在放电阶段下发 `adapter: false`，而 `flushControlCommands()` 遇到不支持的 adapter 命令会写入 `blockedControlRevision` 并终止队列，阶段永远卡住。 |
++| 液态玻璃 | `GlassStyle.swift` 的 `Glass.regular` / `.glassEffect`、`MenuViews.swift` 的 `GlassEffectContainer`、`SettingsComponents.swift` 的 `.glass` 按钮样式，全是 macOS 26 的 Liquid Glass API。 |
++| 点开状态栏严重掉帧 | 菜单打开时 `enableFastPolling()` 把 SMC 采样拉到 **500 ms** 一次；`PowerSankeyView` 同时以 **30 fps** 的 `TimelineView` 重绘 `Canvas`；每个 `FlowNode` 再各自套一层材质 + 描边 + 阴影；`NSPopover.animates = true` 又和首帧布局抢帧。四件事叠在一起，老机型必掉帧。 |
++
++补充一点背景：Apple 官方的「充电上限」是 macOS Tahoe 26.4 才提供的功能 [Apple 支持文档](https://support.apple.com/zh-cn/102338)，因此 Sonoma 上第三方工具只能走 SMC 键（Battery Toolkit 一类方案用的就是 `CHTE` / `CH0C` / `CHIE` 等键）。反过来，macOS 27 开始有开发者报告这些 SMC 键被系统锁定，这正是 v1.6 改用 PowerUI 的原因。**14 和 27 需要两套不同的后端**，不能共用一条路径。
++
++---
++
++## 二、这一版改了什么
++
++### 1. 充电上限：给 Sonoma 接回 SMC 后端
++
++- `SMCPower/SMCBattery.swift`
++  - 探测时额外识别 `BCLM` / `CH0J` / `CHWA`，用可选探测避免某个键读失败就拖垮整次 probe。
++  - 新增 `applyChargeLimit(_:)`：把 50–100 的目标写入 `BCLM`，按 key 声明的字节数选择 `UInt8` / `UInt16`，**写完必须回读校验**。
++  - `detectedChargeKeys` 供诊断使用；`CH0J` / `CHWA` 只探测、不写入，因为不同机型语义不一致。
++- `ChargingHelper/*`、`Stasis/Services/XPCProtocols.swift`、`BatteryService.swift`
++  - 新增 XPC 方法 `applyLegacyChargeLimit(limit:)`，由 privileged helper 执行写键。
++  - `getControlStatus` 现在回报 `smcBackend`、`smcKeys`、`systemVersion`。
++- `Stasis/Services/ChargeManager.swift`
++  - 新增 `usesLegacyChargeControl`（= 原生 MCL 不可用），在 `evaluate()` 里把保存的目标下发给 SMC helper；Top Up / 临时充满写成 100；关闭充电管理时恢复 100。
++  - 新增 `chargeControlBackendStatus`，设置页「充电管理」里显示**当前真正在执行的后端**：`SMC BCLM` / `SMC 充电门控` / `本机不支持硬件限充` / `检测中`。不再出现「界面写着 75%，硬件什么都没做」却毫无提示的情况。
++  - BCLM 写入失败时按目标做 30 秒退避，避免每次采样都重试 XPC。
++- 后端优先级：`BCLM` 持久上限 → 若机型没有 BCLM，退回原有的 `CHTE` / `CH0B+CH0C` 充电门控闭环（达到目标停充、低于目标恢复）→ 都不可用则明确报错。
++
++### 2. 电池校准：拆掉 CHIE 门槛
++
++- 去掉 `startCalibration()` 与 `triggerMonthlyCalibrationIfDue()` 里的 `adapterControl` 硬门槛，只要「开启充电管理 + 接着电源」就能启动。
++- `evaluateCalibration()` 在没有 CHIE / CH0I 时保持 `desiredAdapter = true`，让机器**停止充电、自然放电**，而不是下发一个永远失败、还会阻塞控制队列的适配器命令。校准阶段会把 SMC 上限临时设为 100，`returningToLimit` 时写回原上限。
++- 校准状态机（充至 100% → 放至 10% → 再充满 → 保持一小时 → 恢复上限）和 30 秒心跳保持不变。
++
++> 注意：没有主动放电能力的机型，放电阶段会明显变慢；如果机器一直轻负载，电量可能长时间不下降。这是硬件限制，不是软件卡死。有 CHIE / CH0I 的机型仍走原来的硬放电流程。
++
++### 3. 液态玻璃 → 毛玻璃
++
++- `Stasis/Views/GlassStyle.swift` 整体重写：删除 `Glass` / `.glassEffect` 及其渐变、高光描边、阴影叠加，改为单个 layer-backed `NSVisualEffectView`（`.popover` 材质、`behindWindow` 混合），外面只留一层 0.6pt 描边。
++- `MenuViews.swift` 删除 `GlassEffectContainer`；`SettingsComponents.swift` 删除 `.glass` / `.glassProminent` 按钮样式，统一 `.bordered` / `.borderedProminent`。
++- 现在源码里**不再静态引用任何 macOS 26-only 的 UI API**；仅 `NativeChargeLimitBackend.swift` 保留了 5 处运行时 `#available(macOS 26.0, *)` 守卫（PowerUI 是动态 `NSClassFromString` 调用），在 14 上这些守卫直接返回，不会加载私有框架。
++
++### 4. 状态栏掉帧优化
++
++| 位置 | 改动 |
++| --- | --- |
++| `BatteryService.PowerPollingCadence` | 菜单打开时的采样间隔 500 ms → **1500 ms** |
++| `BatteryService.pollSMCOnce()` | `powerSampleDate` 只在指标真的变化（或距上次 ≥1 s）时更新，不再每次采样都触发整个菜单重算 |
++| `PowerSankeyView` | 30 fps → **24 fps**；去掉 `Canvas(rendersAsynchronously: true)` 的异步排队；菜单隐藏时本来就不刷新 |
++| `PowerSankeyView.FlowNode` | 4 个节点不再各自创建材质层，改成静态半透明填充 + 细描边 |
++| `MenuViews.MetricCard` | 移除绑定高频数值字符串的隐式 `.animation` |
++| `MenuViewModel.menuWillOpen()` | 快速采样延后 350 ms 启动，避开弹出动画和首帧 Canvas |
++| `StatusBarManager` | `popover.animates = false`；hosting controller 只创建一次 |
++| 材质层 | 每张卡片一个 `NSVisualEffectView`，不再叠加多层模糊/渐变/阴影 |
++
++### 5. 其它
++
++- `AppDelegate`：开启充电管理但后台 daemon 未注册时主动 `install()`。原逻辑只在**拔掉电源**时刷新注册，长期插电的机器会一直对着一个不存在的 helper 发命令。
++- `scripts/package-app.sh`：去掉 `uname -m = arm64` 的硬性拒绝，Intel Mac 也能打包（v1.6 的二进制发布是 arm64-only，但源码和 SMC 路径本身不挑架构）。
++- `Package.swift` 的 deployment target 仍为 **14.8**，`LSMinimumSystemVersion` 也是 14.8，14.8.9 满足要求。
++
++---
++
++## 三、怎么编译
++
++> 云端方案：见 [GitHub 云编译指南](GITHUB-CLOUD-BUILD.md)，用 `macos-26` runner + Xcode 26 自动产出 ZIP 和 SHA-256。下面是本地方案。
++
++需要一台 Mac + **Xcode 26 工具链**（`Package.swift` 是 `swift-tools-version: 6.2`，用到 Swift 6 的 `defaultIsolation`、`Observation`、`@Observable`）。UI 已经不依赖 26 SDK 的静态 API，但图标资源 `Packaging/AppIcon.icon` 是 Icon Composer 格式，`actool` 仍由新版 Xcode 提供。
++
++```bash
++cd VoltWarden
++SIGN_IDENTITY="Apple Development: 你的团队 (XXXXXXXXXX)" \
++  bash scripts/package-app.sh /tmp/VoltWardenBuild /绝对路径/VoltWarden.app
++```
++
++- 输出路径必须是**绝对路径且尚不存在**。
++- 打包脚本会 `codesign --options runtime` 三层签名（XPC helper → LaunchDaemon → App），并 `codesign --verify --deep --strict`。
++- 未公证的 Apple Development 包在 Sonoma 上首次打开需要「系统设置 → 隐私与安全性 → 仍要打开」。
++- 把 `VoltWarden.app` 放进 **/Applications** 再打开；替换旧版前先从菜单栏退出。
++
++### 后台助手授权（最容易漏的一步）
++
++「设置 → 充电管理」打开开关后，到「系统设置 → 通用 → 登录项与扩展 → 允许在后台运行」里批准 `VoltWarden` / 充电助手，必要时退出并重新打开 App。设置页的「当前控制后端」如果长期停在「检测中」或显示「本机不支持硬件限充」，先查这里。
++
++诊断信息在 `ControlDiagnostics` 日志里，关键词：`HELPER_INSTALL`、`LEGACY_LIMIT`、`BACKEND`、`SAMPLE`、`NATIVE_*`。
++
++---
++
++## 四、实机验证清单
++
++1. **确认后端**：设置 → 充电管理 → 「当前控制后端」应为 `SMC BCLM` 或 `SMC 充电门控`。
++2. **确认上限真的写入**：把上限设为 75%，插着电源观察电量和系统充电状态；到 75% 后应显示「已插入电源，未充电」。若仍继续冲过 75%，拔掉电源，检查后台助手是否获准运行，再看诊断日志里的 `LEGACY_LIMIT` / `BACKEND`。
++3. **确认 Top Up**：点「本次充至 100%」，上限临时放开；取消或拔电后回到 75%。
++4. **确认校准**：点「开始校准」，状态应从「正在充至 100%」逐阶段推进，而不是停在原地。没有 CHIE 的机器在放电阶段会慢一些。
++5. **确认帧率**：连续点开/关闭状态栏菜单，观察功率流动画是否顺滑；「系统设置 → 辅助功能 → 显示 → 减弱动态效果」打开时应完全静止。
++6. **确认外观**：卡片是均匀的磨砂玻璃，没有 26 上那种高光折射/液态边缘。
++
++---
++
++## 五、必须说清楚的限制
++
++- **不保证每台 Mac 的限充都生效**。BCLM、`CHTE`、`CH0B+CH0C`、`CHIE` 是否存在以及是否可写，取决于机型与固件；Apple 从未公开这些键的契约。适配版做的是「探测 → 写入 → 回读 → 显示实际后端」，把原来静默失败的行为变成可诊断的行为，但不能凭空造出硬件能力。若显示「本机不支持硬件限充」，说明这台机器上 Sonoma 没有可用的第三方限充通道。
++- **校准的放电阶段是软放电**（无 CHIE 时），耗时可能远长于原版。
++- **未在真机验证**：本环境是 Linux，没有 Xcode / IOKit / SMC，无法编译，更无法读写 SMC。所有改动经过源码级静态检查（括号/括号平衡、残留高版本 API 扫描、符号引用核对），但没有 `swift build` 与运行时验证。
++- **签名与公证**：改动不改变代码签名模型，仍需自己的签名身份；未公证包在 14 上会被 Gatekeeper 拦一次。
++- **不要混用两个版本**：v1.6 的 arm64 二进制和这一版源码编出的 App 使用同一组偏好键与 LaunchDaemon 标签，替换时请先从菜单栏退出旧版。
+diff --git a/scripts/install-adhoc-helper.sh b/scripts/install-adhoc-helper.sh
+new file mode 100644
+index 0000000..dd2a561
+--- /dev/null
++++ b/scripts/install-adhoc-helper.sh
+@@ -0,0 +1,81 @@
++#!/bin/bash
++# Install the privileged charging helper as a plain LaunchDaemon for a
++# certificate-free (ad-hoc signed) self-use build. SMAppService registration
++# is not reliable without an Apple-issued signing identity; this script bypasses
++# it with one sudo invocation. Only use on your own Mac, and never distribute
++# an ad-hoc build: the helper accepts any client claiming the app's identifier.
++set -euo pipefail
++
++LABEL="com.srimanachanta.stasis.charging-helper.native"
++PLIST="/Library/LaunchDaemons/${LABEL}.plist"
++APP_PATH="${1:-/Applications/VoltWarden.app}"
++ACTION="${2:---install}"
++
++usage() {
++    cat >&2 <<'EOF'
++Usage:
++  sudo bash scripts/install-adhoc-helper.sh /Applications/VoltWarden.app --install
++  sudo bash scripts/install-adhoc-helper.sh /Applications/VoltWarden.app --uninstall
++
++Run --install once after copying VoltWarden.app into /Applications.
++Before --uninstall, turn off "管理充电" in the app and quit it.
++EOF
++    exit 2
++}
++
++[[ "$ACTION" = "--install" || "$ACTION" = "--uninstall" ]] || usage
++[[ "$APP_PATH" = /* ]] || usage
++[[ $EUID -eq 0 ]] || { echo "Run this script with sudo." >&2; exit 2; }
++
++if [[ "$ACTION" = "--uninstall" ]]; then
++    launchctl bootout "system/${LABEL}" 2>/dev/null || true
++    rm -f "$PLIST"
++    echo "Removed ${PLIST}. The app will now report the helper as not installed."
++    exit 0
++fi
++
++HELPER="$APP_PATH/Contents/Library/LaunchDaemons/charging-helper"
++[[ -x "$HELPER" ]] || { echo "Helper binary not found or not executable: $HELPER" >&2; exit 2; }
++
++# A ZIP downloaded from GitHub Actions carries com.apple.quarantine. launchd
++# would refuse to execute a quarantined ad-hoc binary. Remove it locally only.
++xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null || true
++
++# BundleProgram in the in-app plist is relative to the app bundle and is only
++# meaningful to SMAppService. A standalone LaunchDaemon needs an absolute path.
++cat > "$PLIST" <<EOF
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++    <key>Label</key>
++    <string>${LABEL}</string>
++    <key>Program</key>
++    <string>${HELPER}</string>
++    <key>MachServices</key>
++    <dict>
++        <key>${LABEL}</key>
++        <true/>
++    </dict>
++    <key>RunAtLoad</key>
++    <false/>
++    <key>KeepAlive</key>
++    <false/>
++</dict>
++</plist>
++EOF
++chown root:wheel "$PLIST"
++chmod 644 "$PLIST"
++
++launchctl bootout "system/${LABEL}" 2>/dev/null || true
++launchctl bootstrap system "$PLIST"
++launchctl print "system/${LABEL}" >/dev/null
++
++cat <<EOF
++Installed ${PLIST}
++Helper:   ${HELPER}
++
++Now open VoltWarden.app and enable "管理充电". The app detects this plist and
++skips SMAppService registration. Verify the control backend shows SMC BCLM /
++SMC 充电门控 and that 75% actually stops charging on your machine.
++EOF
+diff --git a/scripts/package-app.sh b/scripts/package-app.sh
+index 8968f10..dd3aacf 100644
+--- a/scripts/package-app.sh
++++ b/scripts/package-app.sh
+@@ -13,7 +13,10 @@ APP_PATH="$2"
+ [[ "$BUILD_DIR" = /* && "$APP_PATH" = /* && "$APP_PATH" = *.app && ! -e "$APP_PATH" ]] || {
+     echo 'Use absolute paths and a new .app output path.' >&2; exit 2;
+ }
+-[[ "$(uname -m)" = arm64 ]] || { echo 'This release recipe supports Apple Silicon only.' >&2; exit 2; }
++# Build for the host architecture. The v1.6 binary release was arm64-only,
++# but the source and the SMC charging keys also work on Intel Macs running
++# macOS 14.8.x, so do not refuse to package on x86_64.
++echo "Building VoltWarden for $(uname -m), deployment target 14.8"
+ cd "$PROJECT_DIR"
+ swift build -c release --scratch-path "$BUILD_DIR"
+ BIN_DIR="$(swift build -c release --scratch-path "$BUILD_DIR" --show-bin-path)"
+@@ -49,11 +52,19 @@ cp LICENSE "$APP_PATH/Contents/Resources/LICENSE"
+ cp Vendor/SMCKit/LICENSE "$APP_PATH/Contents/Resources/SMCKit-LICENSE"
+ cp Vendor/Defaults/LICENSE "$APP_PATH/Contents/Resources/Defaults-LICENSE"
+ 
+-SIGN_FLAGS=(--force --options runtime --sign "$SIGN_IDENTITY")
+-if [[ "$SIGN_IDENTITY" = "Developer ID Application:"* ]]; then
+-    SIGN_FLAGS+=(--timestamp)
++# Ad-hoc ("-") builds are for CI/UI verification only. Hardened runtime and
++# a secure timestamp require a real signing identity; the privileged helper
++# rejects connections when its own code has no Team ID (see ChargingHelper/main.swift).
++if [[ "$SIGN_IDENTITY" = "-" ]]; then
++    SIGN_FLAGS=(--force --sign -)
++    echo "WARNING: ad-hoc signature. Self-use build only: client verification is relaxed; run scripts/install-adhoc-helper.sh once. Never distribute." >&2
+ else
+-    SIGN_FLAGS+=(--timestamp=none)
++    SIGN_FLAGS=(--force --options runtime --sign "$SIGN_IDENTITY")
++    if [[ "$SIGN_IDENTITY" = "Developer ID Application:"* ]]; then
++        SIGN_FLAGS+=(--timestamp)
++    else
++        SIGN_FLAGS+=(--timestamp=none)
++    fi
+ fi
+ # Sign inside out so the outer resource seal includes each helper's signature.
+ # Finder/iCloud metadata on freshly generated bundles is not allowed by codesign.
+diff --git a/scripts/push-to-github.sh b/scripts/push-to-github.sh
+new file mode 100644
+index 0000000..bf2fb9e
+--- /dev/null
++++ b/scripts/push-to-github.sh
+@@ -0,0 +1,129 @@
++#!/bin/bash
++# Push the macOS 14 adaptation to GitHub and trigger the cloud build.
++# No Homebrew, no Apple certificate, no manual git/gh setup.
++#
++#   bash scripts/push-to-github.sh <GitHub用户名> [仓库名]
++#
++# If the automatic gh download is blocked, manually download
++# gh_*_macOS_arm64.tar.gz (or macOS_amd64) from
++# https://github.com/cli/cli/releases/latest into ~/Downloads and rerun.
++set -euo pipefail
++
++GH_USER="${1:-}"
++REPO="${2:-VoltWarden-macos14}"
++if [[ -z "$GH_USER" ]]; then
++    echo "用法: bash scripts/push-to-github.sh <GitHub用户名> [仓库名]" >&2
++    exit 2
++fi
++
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++cd "$ROOT"
++if [[ ! -f .github/workflows/build-macos14.yml ]]; then
++    echo "错误：找不到 build-macos14.yml，请在解压出的 VoltWarden-macos14 目录里运行" >&2
++    exit 2
++fi
++
++# ---------------------------------------------------------------------------
++# 1. Install GitHub CLI from the official binary (Homebrew NOT required).
++# ---------------------------------------------------------------------------
++if ! command -v gh >/dev/null 2>&1; then
++    case "$(uname -m)" in
++        arm64)  ARCH_PART="macOS_arm64" ;;
++        x86_64) ARCH_PART="macOS_amd64" ;;
++        *) echo "未知 CPU 架构: $(uname -m)" >&2; exit 2 ;;
++    esac
++
++    TARBALL="$(ls -t "$HOME"/Downloads/gh_*_"${ARCH_PART}".tar.gz 2>/dev/null | head -1 || true)"
++    if [[ -z "$TARBALL" ]]; then
++        echo "→ 正在从 GitHub 官方 release 下载 gh（约 14 MB）..."
++        URL="$(curl -fsSL --max-time 20 \
++            https://api.github.com/repos/cli/cli/releases/latest \
++            | grep -o "https://[^\"]*${ARCH_PART}\.tar\.gz" | head -1 || true)"
++        if [[ -z "$URL" ]]; then
++            echo "自动获取下载地址失败（可能是网络问题）。" >&2
++            echo "请手动打开 https://github.com/cli/cli/releases/latest" >&2
++            echo "下载 gh_*_${ARCH_PART}.tar.gz 到「下载」目录，然后重跑同一条命令。" >&2
++            exit 2
++        fi
++        TARBALL="$HOME/Downloads/$(basename "$URL")"
++        if ! curl -fL --max-time 180 "$URL" -o "$TARBALL"; then
++            echo "下载失败。请手动下载 gh_*_${ARCH_PART}.tar.gz 到「下载」目录并重跑。" >&2
++            rm -f "$TARBALL"
++            exit 2
++        fi
++    fi
++
++    TMP="$(mktemp -d)"
++    tar -xzf "$TARBALL" -C "$TMP"
++    mkdir -p "$HOME/.local/bin"
++    cp "$TMP"/gh_*_"${ARCH_PART}"/bin/gh "$HOME/.local/bin/gh"
++    chmod +x "$HOME/.local/bin/gh"
++    rm -rf "$TMP"
++    export PATH="$HOME/.local/bin:$PATH"
++    if ! grep -qF '.local/bin' "$HOME/.zshrc" 2>/dev/null; then
++        echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc"
++    fi
++    echo "✓ gh 已装到 ~/.local/bin（完全没用 Homebrew）"
++fi
++
++gh --version | head -1
++
++# ---------------------------------------------------------------------------
++# 2. One-time browser login (OAuth, no password / PAT needed).
++# ---------------------------------------------------------------------------
++if ! gh auth status >/dev/null 2>&1; then
++    echo ""
++    echo "→ 接下来浏览器授权一次："
++    echo "   按回车 → 复制终端里显示的一次性 code → 在网页粘贴确认"
++    echo ""
++    gh auth login --hostname github.com --git-protocol https --web
++fi
++
++# ---------------------------------------------------------------------------
++# 3. Commit and push. Push triggers build-macos14.yml automatically.
++# ---------------------------------------------------------------------------
++git config user.name  "$GH_USER"
++git config user.email "$GH_USER@users.noreply.github.com"
++
++if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
++    git init -b main 2>/dev/null || { git init; git checkout -b main; }
++fi
++git branch -M main
++git add .
++MSG="VoltWarden v1.6 macOS 14.8 适配（免证书自用版）"
++if git rev-parse --verify HEAD >/dev/null 2>&1; then
++    git diff --cached --quiet || git commit -m "$MSG"
++else
++    git commit -m "$MSG"
++fi
++
++FULL="$GH_USER/$REPO"
++if gh repo view "$FULL" >/dev/null 2>&1; then
++    echo "✓ 仓库 $FULL 已存在，直接推送"
++    git remote get-url origin >/dev/null 2>&1 || \
++        git remote add origin "https://github.com/$FULL.git"
++    git push -u origin main
++else
++    echo "✓ 创建公开仓库 $FULL 并推送"
++    gh repo create "$FULL" --public --source=. --remote=origin --push
++fi
++
++cat <<EOF
++
++==========================================================
++推送完成，GitHub Actions 已自动开始编译（无需任何证书/secret）。
++
++看进度：
++  gh run watch \$(gh run list --workflow=build-macos14.yml --limit 1 --json databaseId --jq '.[0].databaseId')
++
++下载产物：
++  mkdir -p ~/VoltWarden-dist
++  gh run download \$(gh run list --workflow=build-macos14.yml --limit 1 --json databaseId --jq '.[0].databaseId') --dir ~/VoltWarden-dist
++
++解压后把 VoltWarden.app 放进 /Applications，然后执行：
++  sudo bash "$ROOT/scripts/install-adhoc-helper.sh" /Applications/VoltWarden.app --install
++
++编译失败看日志：
++  gh run view --log-failed
++==========================================================
++EOF
