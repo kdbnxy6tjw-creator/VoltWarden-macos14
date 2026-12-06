@@ -18,7 +18,7 @@ APP_PATH="$2"
 # macOS 14.8.x, so do not refuse to package on x86_64.
 echo "Building VoltWarden for $(uname -m), deployment target 14.8"
 cd "$PROJECT_DIR"
-swift build -c release --scratch-path "$BUILD_DIR"
+swift build -c release --scratch-path "$BUILD_DIR" -Xswiftc -Onone
 BIN_DIR="$(swift build -c release --scratch-path "$BUILD_DIR" --show-bin-path)"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" \
     "$APP_PATH/Contents/XPCServices/helper.xpc/Contents/MacOS" \

@@ -146,7 +146,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          swift test --scratch-path .build 2>&1 \
+          swift test --scratch-path .build -Xswiftc -Onone 2>&1 \
             | tee "$RUNNER_TEMP/swift-test.log"
 
       - name: Build, assemble and sign VoltWarden.app

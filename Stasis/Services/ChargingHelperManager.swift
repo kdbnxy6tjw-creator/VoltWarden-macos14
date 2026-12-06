@@ -18,6 +18,18 @@ enum ChargingHelperRefreshPolicy {
     }
 }
 
+/// Detection for the manually installed LaunchDaemon (certificate-free build).
+/// Kept outside ChargingHelperManager: @Observable macro expansion and the
+/// initialiser's stored-property ordering both stay untouched.
+private enum ManualDaemon {
+    static let plistPath =
+        "/Library/LaunchDaemons/com.srimanachanta.stasis.charging-helper.native.plist"
+
+    static var isInstalled: Bool {
+        FileManager.default.fileExists(atPath: plistPath)
+    }
+}
+
 @MainActor
 @Observable
 class ChargingHelperManager {
@@ -32,16 +44,6 @@ class ChargingHelperManager {
 
     private static let plistName =
         "com.srimanachanta.stasis.charging-helper.native.plist"
-
-    /// Present only when scripts/install-adhoc-helper.sh was used. A plain
-    /// LaunchDaemon plist does not make SMAppService.status become .enabled,
-    /// so the UI needs to recognise it explicitly.
-    private static let manualDaemonPlist =
-        "/Library/LaunchDaemons/com.srimanachanta.stasis.charging-helper.native.plist"
-
-    private static var hasManualDaemon: Bool {
-        FileManager.default.fileExists(atPath: manualDaemonPlist)
-    }
 
     // MARK: - State
 
@@ -64,11 +66,11 @@ class ChargingHelperManager {
     // MARK: - Status
 
     var isInstalled: Bool {
-        Self.hasManualDaemon || service.status == .enabled
+        ManualDaemon.isInstalled || service.status == .enabled
     }
 
     var isRegistered: Bool {
-        Self.hasManualDaemon || service.status == .enabled || service.status == .requiresApproval
+        ManualDaemon.isInstalled || service.status == .enabled || service.status == .requiresApproval
     }
 
     // MARK: - Init
@@ -81,7 +83,7 @@ class ChargingHelperManager {
                     Self.plistName
             )
 
-        if Self.hasManualDaemon {
+        if ManualDaemon.isInstalled {
             helperStatus = .installed
             return
         }
@@ -109,7 +111,7 @@ class ChargingHelperManager {
         // Ad-hoc self-use builds cannot rely on ServiceManagement: the daemon
         // was installed once with sudo instead. Keep the UI consistent rather
         // than attempting a registration that would fail.
-        if Self.hasManualDaemon {
+        if ManualDaemon.isInstalled {
             logger.info("Manual charging helper daemon detected; skipping SMAppService registration")
             refreshStatus()
             return
@@ -154,7 +156,7 @@ class ChargingHelperManager {
 
     func uninstall() throws {
 
-        if Self.hasManualDaemon {
+        if ManualDaemon.isInstalled {
             logger.warning(
                 "Manual charging helper daemon must be removed with scripts/install-adhoc-helper.sh --uninstall"
             )
@@ -178,7 +180,7 @@ class ChargingHelperManager {
 
     func refreshStatus() {
 
-        if Self.hasManualDaemon {
+        if ManualDaemon.isInstalled {
             helperStatus = .installed
             return
         }
