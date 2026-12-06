@@ -23,7 +23,10 @@ cd "$PROJECT_DIR"
 # "@$sSbScA_pSgIeAghyg_SbIeAghn_TR" -> SmallVector 2^32+1 -> SIGABRT.
 # Swift 6 语言模式专属；Swift 5 编译同一代码正常。
 # Package.swift 保持原样，.defaultIsolation(MainActor.self) 不能删。
-swift build -c release --scratch-path "$BUILD_DIR" -Xswiftc -swift-version -Xswiftc 5
+# Swift 5 下 IRGen 已通过；Swift 6.3.3 的 #87462 是 release 优化器
+# EarlyPerfInliner 在 PassthroughHostingView 合成 deinit 上 SIGSEGV。
+# debug 构建（本身 -Onone）已完整通过，release 同样关优化即可。
+swift build -c release --scratch-path "$BUILD_DIR" -Xswiftc -swift-version -Xswiftc 5 -Xswiftc -Onone
 BIN_DIR="$(swift build -c release --scratch-path "$BUILD_DIR" --show-bin-path)"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" \
     "$APP_PATH/Contents/XPCServices/helper.xpc/Contents/MacOS" \
