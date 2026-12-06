@@ -18,26 +18,13 @@ APP_PATH="$2"
 # macOS 14.8.x, so do not refuse to package on x86_64.
 echo "Building VoltWarden for $(uname -m), deployment target 14.8"
 cd "$PROJECT_DIR"
-LOG_DIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/VWBuildLogs"; mkdir -p "$LOG_DIR"
-cp Package.swift "$LOG_DIR/Package.swift.orig"
-N=0; OK=0; CFG=release
-for MODE in split-files split-files-swift5; do
- N=$((N+1)); cp "$LOG_DIR/Package.swift.orig" Package.swift
- F=(-Xswiftc -Onone -Xswiftc -disable-batch-mode)
- if [[ "$MODE" = split-files-swift5 ]]; then
-  /usr/bin/python3 -c "from pathlib import Path;p=Path('Package.swift');p.write_text(p.read_text().replace('.defaultIsolation(MainActor.self),',''))"
-  F+=(-Xswiftc -swift-version -Xswiftc 5)
- fi
- rm -rf "$BUILD_DIR"; ALOG="$LOG_DIR/a${N}.log"
- echo "=== attempt $N: $MODE ==="
- if swift build -c "$CFG" --scratch-path "$BUILD_DIR" "${F[@]}" -v > "$ALOG" 2>&1; then echo "=== attempt $N SUCCEEDED ==="; OK=1; break; fi
- echo "=== attempt $N FAILED ==="
- grep -nE 'While emitting IR|While evaluating request|Assertion|fatal error|error: |signal [0-9]+|unknown argument|Stack dump' "$ALOG" | head -40 || true
- echo "--- full log uploaded: $ALOG ---"
-done
-[[ "$OK" = 1 ]] || { echo "both failed"; exit 1; }
-echo "Built with $MODE"
-BIN_DIR="$(swift build -c "$CFG" --scratch-path "$BUILD_DIR" --show-bin-path)"
+
+# Swift 6.3.3 IRGen bug swiftlang/swift#88027 / #91702:
+# "@$sSbScA_pSgIeAghyg_SbIeAghn_TR" -> SmallVector 2^32+1 -> SIGABRT.
+# Swift 6 语言模式专属；Swift 5 编译同一代码正常。
+# Package.swift 保持原样，.defaultIsolation(MainActor.self) 不能删。
+swift build -c release --scratch-path "$BUILD_DIR" -Xswiftc -swift-version -Xswiftc 5
+BIN_DIR="$(swift build -c release --scratch-path "$BUILD_DIR" --show-bin-path)"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" \
     "$APP_PATH/Contents/XPCServices/helper.xpc/Contents/MacOS" \
     "$APP_PATH/Contents/Library/LaunchDaemons"
