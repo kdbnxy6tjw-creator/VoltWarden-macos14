@@ -280,6 +280,7 @@ jobs:
             ${{ runner.temp }}/swift-test.log
             ${{ runner.temp }}/package.log
             ${{ runner.temp }}/notarize.log
+            ${{ runner.temp }}/VWBuildLogs/*.log
           if-no-files-found: ignore
 
       - name: Upload VoltWarden.app archive

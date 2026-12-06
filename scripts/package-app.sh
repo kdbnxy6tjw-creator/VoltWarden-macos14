@@ -18,40 +18,25 @@ APP_PATH="$2"
 # macOS 14.8.x, so do not refuse to package on x86_64.
 echo "Building VoltWarden for $(uname -m), deployment target 14.8"
 cd "$PROJECT_DIR"
-# VW_BUILD_FALLBACK: retry across Xcode 26.x toolchains / Swift settings
-LOG_DIR="${TMPDIR:-/tmp}/VWBuildLogs"; mkdir -p "$LOG_DIR"
+LOG_DIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/VWBuildLogs"; mkdir -p "$LOG_DIR"
 cp Package.swift "$LOG_DIR/Package.swift.orig"
-XCODES=( /Applications/Xcode_26*.app )
-if [[ ! -d "${XCODES[0]}" ]]; then XCODES=("$(xcode-select -p | sed 's|/Contents/Developer$||')"); fi
-N=0; OK=0; CFG=release; MODE_USED=baseline; XCODE_USED=""
-for XCODE_APP in "${XCODES[@]}"; do
-  export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
-  for MODE in baseline no-default-isolation debug; do
-    N=$((N+1))
-    cp "$LOG_DIR/Package.swift.orig" Package.swift
-    CFG=release
-    if [[ "$MODE" = "no-default-isolation" ]]; then
-      /usr/bin/python3 -c "from pathlib import Path; p=Path('Package.swift'); p.write_text(p.read_text().replace('.defaultIsolation(MainActor.self),',''))"
-    fi
-    if [[ "$MODE" = "debug" ]]; then CFG=debug; fi
-    rm -rf "$BUILD_DIR"
-    ALOG="$LOG_DIR/a${N}.log"
-    echo "=== attempt $N: $(basename "$XCODE_APP") / $MODE / $CFG ==="
-    if swift build -c "$CFG" --scratch-path "$BUILD_DIR" -Xswiftc -Onone -v > "$ALOG" 2>&1; then
-      echo "=== attempt $N SUCCEEDED ==="
-      OK=1; MODE_USED="$MODE"; XCODE_USED="$XCODE_APP"
-      break
-    fi
-    echo "=== attempt $N FAILED; compiler crash context ==="
-    grep -E '^\[[0-9]+/[0-9]+\]|error: |Stack dump|fatalError|swift-frontend' "$ALOG" | tail -25 || true
-    echo "--- last Swift files handed to swiftc ---"
-    grep -oE '[^ ]+\.swift' "$ALOG" | tail -10 || true
-  done
-  if [[ "$OK" = 1 ]]; then break; fi
+N=0; OK=0; CFG=release
+for MODE in split-files split-files-swift5; do
+ N=$((N+1)); cp "$LOG_DIR/Package.swift.orig" Package.swift
+ F=(-Xswiftc -Onone -Xswiftc -disable-batch-mode)
+ if [[ "$MODE" = split-files-swift5 ]]; then
+  /usr/bin/python3 -c "from pathlib import Path;p=Path('Package.swift');p.write_text(p.read_text().replace('.defaultIsolation(MainActor.self),',''))"
+  F+=(-Xswiftc -swift-version -Xswiftc 5)
+ fi
+ rm -rf "$BUILD_DIR"; ALOG="$LOG_DIR/a${N}.log"
+ echo "=== attempt $N: $MODE ==="
+ if swift build -c "$CFG" --scratch-path "$BUILD_DIR" "${F[@]}" -v > "$ALOG" 2>&1; then echo "=== attempt $N SUCCEEDED ==="; OK=1; break; fi
+ echo "=== attempt $N FAILED ==="
+ grep -nE 'While emitting IR|While evaluating request|Assertion|fatal error|error: |signal [0-9]+|unknown argument|Stack dump' "$ALOG" | head -40 || true
+ echo "--- full log uploaded: $ALOG ---"
 done
-if [[ "$OK" != 1 ]]; then echo "All $N attempts failed"; exit 1; fi
-if [[ -n "${GITHUB_ENV:-}" ]]; then echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"; fi
-echo "Built with $(basename "$XCODE_USED"), mode $MODE_USED, config $CFG"
+[[ "$OK" = 1 ]] || { echo "both failed"; exit 1; }
+echo "Built with $MODE"
 BIN_DIR="$(swift build -c "$CFG" --scratch-path "$BUILD_DIR" --show-bin-path)"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" \
     "$APP_PATH/Contents/XPCServices/helper.xpc/Contents/MacOS" \
