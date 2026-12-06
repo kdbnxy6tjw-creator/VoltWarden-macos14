@@ -74,7 +74,7 @@ jobs:
           uname -m
           xcode-select -p
           xcodebuild -version
-          XCODE_MAJOR="$(xcodebuild -version | head -1 | awk '{print $2}' | cut -d. -f1)"
+          XCODE_MAJOR="$(xcodebuild -version | awk 'NR==1 {print $2}' | cut -d. -f1)"
           if (( XCODE_MAJOR < 26 )); then
             echo "::error::Xcode 26+ is required to compile Packaging/AppIcon.icon"
             exit 1
@@ -132,7 +132,7 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" "$EXISTING_DEFAULT"
           security default-keychain -d user -s "$KEYCHAIN"
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
-            | sed -n 's/.*"\(.*\)".*/\1/p' | head -1)"
+            | sed -n 's/.*"\(.*\)".*/\1/p' | awk 'NR==1')"
           [[ -n "$IDENTITY" ]] || { echo "::error::No usable codesigning identity in the .p12"; exit 1; }
           echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
           echo "keychain=$KEYCHAIN" >> "$GITHUB_OUTPUT"
@@ -179,11 +179,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "--- linked platform / SDK ---"
-          xcrun vtool -show-build "$APP_PATH/Contents/MacOS/stasis" | head -12
+          xcrun vtool -show-build "$APP_PATH/Contents/MacOS/stasis" | awk 'NR<=12'
           echo "--- minimum system version ---"
           /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP_PATH/Contents/Info.plist"
           echo "--- signature ---"
-          codesign -dv --verbose=3 "$APP_PATH" 2>&1 | head -20 || true
+          codesign -dv --verbose=3 "$APP_PATH" 2>&1 | awk 'NR<=20' || true
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
       - name: Notarize (optional)
@@ -235,8 +235,8 @@ jobs:
           ==========================================================
           Commit:            $GITHUB_SHA
           Runner:            $(sw_vers -productVersion) / $(uname -m)
-          Xcode:             $(xcodebuild -version | head -1)
-          Swift:             $(xcrun swift --version 2>&1 | head -1)
+          Xcode:             $(xcodebuild -version | awk 'NR==1')
+          Swift:             $(xcrun swift --version 2>&1 | awk 'NR==1')
           macOS SDK:         $SDK_VERSION
           Deployment target: 14.8
           Signing mode:      $SIGN_MODE
@@ -260,7 +260,7 @@ jobs:
             echo "| Item | Value |"
             echo "| --- | --- |"
             echo "| Runner | $(sw_vers -productVersion) / $(uname -m) |"
-            echo "| Xcode | $(xcodebuild -version | head -1) |"
+            echo "| Xcode | $(xcodebuild -version | awk 'NR==1') |"
             echo "| macOS SDK | $SDK_VERSION |"
             echo "| Deployment target | **14.8** |"
             echo "| Signing | **$SIGN_MODE** |"
