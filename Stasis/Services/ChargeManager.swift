@@ -1280,6 +1280,8 @@ class ChargeManager {
 
         } catch {
 
+            record("CHARGE_ERROR", error.localizedDescription)
+
             if error.localizedDescription.localizedCaseInsensitiveContains("not supported") {
                 runtimeChargingControlUnsupported = true
                 chargeControlBackendStatus = lastAppliedLegacyLimit != nil

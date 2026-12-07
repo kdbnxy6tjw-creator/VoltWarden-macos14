@@ -519,7 +519,7 @@ public struct SMCBattery: Sendable {
                 ])
 
             try SMCKit.shared
-                .writeData(
+                .writeRaw(
                     "CHTE",
                     value
                 )

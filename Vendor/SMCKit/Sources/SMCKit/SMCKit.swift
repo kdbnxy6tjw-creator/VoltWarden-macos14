@@ -121,6 +121,18 @@ public final class SMCKit: Sendable {
         try check(result, key: key.toString())
     }
 
+    /// Write using the key's real SMC type/size (writeData only allows hex_,
+    /// but CHTE is ui32 on this firmware, so it was rejected before SMCWriteKey).
+    public func writeRaw(_ key: FourCharCode, _ value: Data) throws {
+        let info = try getKeyInformation(key)
+        var bytes = Array(value.prefix(Int(info.size)))
+        if bytes.count < Int(info.size) { bytes += Array(repeating: 0, count: Int(info.size) - bytes.count) }
+        var buf = SMCVal_t(key: key.toCharArray(), dataSize: info.size,
+                           dataType: info.type.toCharArray(), bytes: smcBytes(bytes))
+        let result = SMCWriteKey(&buf, self.connection)
+        try check(result, key: key.toString())
+    }
+
     public func writeString(_ key: FourCharCode, _ value: String) throws {
         let keyInfo = try getKeyInformation(key)
 
